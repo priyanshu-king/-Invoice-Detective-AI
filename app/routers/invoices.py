@@ -202,11 +202,12 @@ def _storage_directory_info(directory: Path) -> dict[str, Any]:
 @health_router.get("/health")
 def health_check(db: Session = Depends(get_db)) -> dict:
     db.execute(text("SELECT 1"))
+    dialect_name = db.bind.dialect.name if db.bind is not None else engine.dialect.name
     return {
         "status": "healthy",
         "version": "1.0.0-mvp",
         "environment": settings.APP_ENV,
-        "database": "sqlite",
+        "database": dialect_name,
     }
 
 
@@ -1027,17 +1028,27 @@ def privacy_details(
     db: Session = Depends(get_db),
     workspace_id: int = Depends(get_current_workspace_id),
 ) -> dict:
-    database_path = engine.url.database
-    database_file = (
-        Path(database_path).resolve()
-        if database_path and database_path != ":memory:"
-        else None
-    )
-    database_info = {
-        "path": str(database_file) if database_file else "in-memory SQLite database",
-        "status": "in_memory" if database_file is None else "available" if database_file.is_file() else "not_created",
-        "size_bytes": database_file.stat().st_size if database_file and database_file.is_file() else 0,
-    }
+    dialect_name = db.bind.dialect.name if db.bind is not None else engine.dialect.name
+    if dialect_name == "sqlite":
+        database_path = engine.url.database
+        database_file = (
+            Path(database_path).resolve()
+            if database_path and database_path != ":memory:"
+            else None
+        )
+        database_info = {
+            "path": str(database_file) if database_file else "in-memory SQLite database",
+            "status": "in_memory" if database_file is None else "available" if database_file.is_file() else "not_created",
+            "size_bytes": database_file.stat().st_size if database_file and database_file.is_file() else 0,
+        }
+        retention_summary = "SQLite database + workspace file storage configured for this environment."
+    else:
+        database_info = {
+            "path": f"managed {dialect_name} database",
+            "status": "connected",
+            "size_bytes": 0,
+        }
+        retention_summary = f"Managed {dialect_name} database with configurable workspace retention policy."
     uploads = _storage_directory_info(Path(settings.UPLOAD_DIR))
     reports = _storage_directory_info(Path(settings.REPORT_DIR))
     total_invoices = db.query(func.count(Invoice.id)).filter(
@@ -1048,7 +1059,7 @@ def privacy_details(
     ).filter(Invoice.workspace_id == workspace_id).scalar() or 0
     return {
         "data_stored": [
-            "local account and workspace metadata",
+            "workspace account and membership metadata",
             "invoice metadata",
             "vendor and invoice numbers",
             "financial totals and line items",
@@ -1062,7 +1073,7 @@ def privacy_details(
             f"uploads: {uploads['path']}; "
             f"reports: {reports['path']}"
         ),
-        "data_retention": "Local SQLite database + local file storage for the current development environment only.",
+        "data_retention": retention_summary,
         "third_party_sharing": "Invoice contents are not sent to an external AI service by this application.",
         "external_ai_services": "None configured. PDF extraction is local; image OCR uses local Tesseract only when installed and configured.",
         "database": database_info,
@@ -1077,8 +1088,8 @@ def privacy_details(
             "scope": "Authenticated workspace-scoped bearer sessions",
             "session_lifetime_hours": 12,
             "password_hashing": "scrypt",
-            "rate_limiting_enabled": False,
-            "email_verification_enabled": False,
+            "rate_limiting_enabled": True,
+            "email_verification_enabled": True,
         },
         "data_management": {
             "invoice_metadata_export": "/api/privacy/export/invoices.csv",

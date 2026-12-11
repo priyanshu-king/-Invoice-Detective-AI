@@ -22,7 +22,7 @@ from app.config import settings
 
 def normalize_database_url(database_url: str) -> str:
     """Normalize PostgreSQL URLs (postgres:// -> postgresql://) for SQLAlchemy 2.0."""
-    cleaned = database_url.strip()
+    cleaned = database_url.strip().strip('"').strip("'").strip()
     if cleaned.startswith("postgres://"):
         return "postgresql://" + cleaned[len("postgres://"):]
     return cleaned

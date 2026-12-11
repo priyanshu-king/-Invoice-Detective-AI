@@ -350,7 +350,7 @@ def test_normalize_database_url_for_postgres_and_sqlite():
     from app.database import normalize_database_url
 
     assert (
-        normalize_database_url("postgres://user:pass@ep-cool.neon.tech:5432/neondb?sslmode=require")
+        normalize_database_url('  "postgres://user:pass@ep-cool.neon.tech:5432/neondb?sslmode=require"  ')
         == "postgresql://user:pass@ep-cool.neon.tech:5432/neondb?sslmode=require"
     )
     assert (
@@ -358,3 +358,41 @@ def test_normalize_database_url_for_postgres_and_sqlite():
         == "postgresql://user:pass@localhost:5432/db"
     )
     assert normalize_database_url("sqlite:///./invoice_detective.db") == "sqlite:///./invoice_detective.db"
+
+
+def test_0001_additive_non_sqlite_branch_skips_existing_workspace_index(tmp_path, saas_env):
+    import importlib
+    from alembic.migration import MigrationContext
+    from alembic.operations import Operations
+    from sqlalchemy import inspect as sa_inspect
+    from app.database import upgrade_database
+
+    client, _ = saas_env
+    api_health = client.get("/api/health")
+    assert api_health.status_code == 200
+    assert api_health.json()["database"] == "sqlite"
+
+    migration_0001 = importlib.import_module("migrations.versions.0001_additive_schema_baseline")
+    db_path = tmp_path / "pg-branch-sim.db"
+    test_engine = create_engine(f"sqlite:///{db_path}")
+    try:
+        # Step 1: full upgrade from empty DB to head twice cleanly
+        upgrade_database(test_engine, backup_dir=tmp_path / "backups")
+        upgrade_database(test_engine, backup_dir=tmp_path / "backups")
+
+        # Step 2: invoke 0001_additive non-SQLite branch against a schema where
+        # Base.metadata.create_all already created ix_invoices_workspace_id
+        with test_engine.begin() as conn:
+            original_name = conn.dialect.name
+            conn.dialect.name = "postgresql"
+            try:
+                ctx = MigrationContext.configure(conn)
+                with Operations.context(ctx):
+                    migration_0001.upgrade()
+            finally:
+                conn.dialect.name = original_name
+
+            index_names = {idx["name"] for idx in sa_inspect(conn).get_indexes("invoices")}
+            assert "ix_invoices_workspace_id" in index_names
+    finally:
+        test_engine.dispose()

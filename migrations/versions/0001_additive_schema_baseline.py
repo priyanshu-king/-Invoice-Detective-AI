@@ -74,11 +74,12 @@ def upgrade() -> None:
     )
 
     inspector = sa.inspect(bind)
-    if (
-        inspector.has_table("invoices")
-        and "ix_invoices_workspace_id" not in inspector.get_indexes("invoices")
-    ):
-        op.create_index("ix_invoices_workspace_id", "invoices", ["workspace_id"])
+    if inspector.has_table("invoices"):
+        existing_indexes = {
+            idx.get("name") for idx in inspector.get_indexes("invoices")
+        }
+        if "ix_invoices_workspace_id" not in existing_indexes:
+            op.create_index("ix_invoices_workspace_id", "invoices", ["workspace_id"])
 
 
 def downgrade() -> None:
