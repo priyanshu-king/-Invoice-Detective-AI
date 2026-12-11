@@ -3,7 +3,7 @@
 ## Current status
 - Backend includes local authentication and workspace-scoped APIs for invoice upload/review, duplicate and arithmetic findings, purchase orders, vendor intelligence, reports, privacy exports, and persisted settings.
 - Frontend is a React + TypeScript + Vite application connected to the local API. Unsupported integrations are presented as unavailable rather than simulated.
-- SQLite initialization uses safe additive upgrades. Existing monetary columns are not rebuilt; audit and purchase-order calculations use `Decimal` in application logic and API responses remain JSON numbers for compatibility.
+- SQLite initialization uses Alembic versioned, additive migrations with a verified pre-migration snapshot. Existing monetary columns are not rebuilt; audit and purchase-order calculations use `Decimal` in application logic and API responses remain JSON numbers for compatibility.
 - OCR is local and optional: PyMuPDF handles embedded PDF text; Tesseract handles images and scanned PDFs only when installed/configured. Invoice data is not sent to an external OCR service.
 
 ## Phase 1: Project scaffolding and health checks
@@ -45,6 +45,7 @@
 - [x] Backend dependencies and app bootstrap.
 - [x] Frontend scaffolding.
 - [x] Database + upload + parsing.
+- [x] Versioned, data-preserving SQLite migration baseline.
 - [x] Detection engine and findings.
 - [x] Dashboard, review workflow, and reports.
 - [x] Expose the existing PO comparison service through the API and verify persisted mismatch findings.

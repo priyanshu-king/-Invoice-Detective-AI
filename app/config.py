@@ -5,6 +5,7 @@ Loads settings from .env file using Pydantic Settings.
 """
 
 from typing import Optional
+from pydantic import Field
 from pydantic_settings import BaseSettings
 
 
@@ -15,24 +16,63 @@ class Settings(BaseSettings):
     APP_ENV: str = "development"
     APP_SECRET_KEY: str = "change-me-to-a-random-secret"
     DEBUG: bool = True
+    ALLOW_PUBLIC_AUTH: bool = False
+    FRONTEND_BASE_URL: str = "http://127.0.0.1:5174"
+    PLATFORM_ADMIN_EMAILS: str = ""
 
     # Database
     DATABASE_URL: str = "sqlite:///./invoice_detective.db"
+    DB_BACKUP_DIR: str = "./database_backups"
     SEED_DEMO_DATA: bool = False
 
-    # File upload
+    # File upload & storage
+    STORAGE_BACKEND: str = "local"
     UPLOAD_DIR: str = "./uploads"
     MAX_FILE_SIZE_MB: int = 20
     MAX_UPLOAD_COUNT: int = 50
+    DEFAULT_RETENTION_DAYS: int = Field(default=365, ge=30, le=3650)
 
     # Reports
     REPORT_DIR: str = "./reports"
 
-    # CORS — comma-separated origins
+    # CORS — comma-separated origins + optional regex (e.g., Vercel preview subdomains)
     CORS_ORIGINS: str = "http://localhost:5173,http://localhost:5174,http://127.0.0.1:5173,http://127.0.0.1:5174"
+    CORS_ORIGIN_REGEX: str = ""
+
+    # Rate limits (requests per minute per client IP)
+    RATE_LIMIT_AUTH_PER_MINUTE: int = Field(default=30, ge=5, le=1000)
+    RATE_LIMIT_CONTACT_PER_MINUTE: int = Field(default=12, ge=2, le=500)
+
+    # Transactional Email (console | smtp | resend)
+    EMAIL_PROVIDER: str = "console"
+    EMAIL_FROM: str = ""
+    SUPPORT_EMAIL: str = ""
+    BILLING_EMAIL: str = ""
+    BUSINESS_NOTIFY_EMAIL: str = ""
+    ADMIN_EMAIL: str = ""
+    RESEND_API_KEY: str = ""
+    SMTP_HOST: str = ""
+    SMTP_PORT: int = 587
+    SMTP_USER: str = ""
+    SMTP_PASSWORD: str = ""
+    SMTP_SECURE: bool = False
+    SMTP_USE_TLS: bool = True
+
+    # Razorpay INR Billing (TEST MODE ONLY until explicitly approved)
+    RAZORPAY_MODE: str = "test"
+    RAZORPAY_LIVE_APPROVED: bool = False
+    RAZORPAY_KEY_ID: str = ""
+    RAZORPAY_KEY_SECRET: str = ""
+    RAZORPAY_WEBHOOK_SECRET: str = ""
 
     # OCR (optional — set path to tesseract binary)
     TESSERACT_PATH: Optional[str] = None
+
+    # Deterministic review-risk weights; configurable per backend environment
+    RISK_WEIGHT_LOW: float = Field(default=8, ge=0, le=100)
+    RISK_WEIGHT_MEDIUM: float = Field(default=22, ge=0, le=100)
+    RISK_WEIGHT_HIGH: float = Field(default=40, ge=0, le=100)
+    RISK_WEIGHT_CRITICAL: float = Field(default=55, ge=0, le=100)
 
     # Server
     HOST: str = "127.0.0.1"
@@ -44,9 +84,23 @@ class Settings(BaseSettings):
         return [origin.strip() for origin in self.CORS_ORIGINS.split(",") if origin.strip()]
 
     @property
+    def platform_admin_emails_list(self) -> set[str]:
+        """Normalized lowercase set of owner/platform admin email addresses."""
+        return {
+            email.strip().lower()
+            for email in self.PLATFORM_ADMIN_EMAILS.split(",")
+            if email.strip()
+        }
+
+    @property
     def max_file_size_bytes(self) -> int:
         """Maximum file size in bytes."""
         return self.MAX_FILE_SIZE_MB * 1024 * 1024
+
+    @property
+    def admin_notify_email(self) -> str:
+        """Primary recipient email for admin notifications (enquiries, registrations, billing alerts)."""
+        return (self.ADMIN_EMAIL or self.BUSINESS_NOTIFY_EMAIL or self.SUPPORT_EMAIL).strip()
 
     model_config = {
         "env_file": ".env",

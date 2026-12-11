@@ -175,6 +175,9 @@ def parse_invoice_text(text: str) -> dict:
             "currency": "INR",
             "subtotal": None,
             "tax_amount": None,
+            "cgst_amount": None,
+            "sgst_amount": None,
+            "igst_amount": None,
             "tax_rate": None,
             "discount_amount": None,
             "total_amount": None,
@@ -193,6 +196,9 @@ def parse_invoice_text(text: str) -> dict:
         "currency": "INR",
         "subtotal": None,
         "tax_amount": None,
+        "cgst_amount": None,
+        "sgst_amount": None,
+        "igst_amount": None,
         "tax_rate": None,
         "discount_amount": None,
         "total_amount": None,
@@ -347,7 +353,7 @@ def parse_invoice_text(text: str) -> dict:
 
     # Tax
     component_amounts = {}
-    for label in ("CGST", "SGST"):
+    for label in ("CGST", "SGST", "IGST"):
         for line in text.splitlines():
             if re.search(rf"\b{label}\b", line, re.IGNORECASE):
                 matches = re.findall(r"(?<![\d.])(\d[\d,]*(?:\.\d{1,2})?)(?![\d.]|\s*%)", line)
@@ -355,11 +361,17 @@ def parse_invoice_text(text: str) -> dict:
                     component_amounts[label] = _parse_amount(matches[-1])
                     break
 
-    if component_amounts.get("CGST") is not None and component_amounts.get("SGST") is not None:
+    result["cgst_amount"] = component_amounts.get("CGST")
+    result["sgst_amount"] = component_amounts.get("SGST")
+    result["igst_amount"] = component_amounts.get("IGST")
+
+    if component_amounts.get("IGST") is not None:
+        result["tax_amount"] = component_amounts["IGST"]
+    elif component_amounts.get("CGST") is not None and component_amounts.get("SGST") is not None:
         result["tax_amount"] = component_amounts["CGST"] + component_amounts["SGST"]
     else:
         tax_patterns = [
-            r'(?:\bTotal\s+Tax\b|\bTax\b|\bGST\b|\bVAT\b|\bIGST\b)\s*(?:\(\d+(?:\.\d+)?%?\))?\s*[:\-]?\s*[\$€£₹]?\s*(' + amount_pattern + ')',
+            r'(?:\bTotal\s+Tax\b|\bTax\b|\bGST\b|\bVAT\b)\s*(?:\(\d+(?:\.\d+)?%?\))?\s*[:\-]?\s*[\$€£₹]?\s*(' + amount_pattern + ')',
         ]
         for pattern in tax_patterns:
             match = re.search(pattern, text, re.IGNORECASE)
@@ -447,19 +459,27 @@ def _extract_line_items(text: str) -> list[dict]:
     # Common line item pattern: description, number, number, number on same line
     # e.g., "Widget A    2    10.00    20.00"
     line_pattern = re.compile(
-        r'^(.{3,50}?)\s+(-?\d+(?:\.\d+)?)\s+(-?[\d,]+(?:\.\d+)?)\s+(-?[\d,]+(?:\.\d+)?)\s*$',
+        r'^(.{3,50}?)\s+(-?\d+(?:\.\d+)?)\s+(-?[\d,]+(?:\.\d+)?)\s+'
+        r'(-?[\d,]+(?:\.\d+)?)(?:\s+(\d{1,2}(?:\.\d+)?)%\s+(-?[\d,]+(?:\.\d+)?))?\s*$',
         re.MULTILINE
     )
 
     for i, match in enumerate(line_pattern.finditer(text)):
         desc = match.group(1).strip()
         # Skip header-like rows
-        if re.match(r'^(description|item|product|service|particular|s\.?\s*no|sr)', desc, re.IGNORECASE):
+        if re.match(
+            r'^(?:(?:description|item|product|service|particular)(?:\s+(?:name|details|description))?'
+            r'|s\.?\s*no\.?|sr\.?\s*(?:no\.?)?)$',
+            desc,
+            re.IGNORECASE,
+        ):
             continue
 
         qty = _parse_amount(match.group(2))
         unit_price = _parse_amount(match.group(3))
         amount = _parse_amount(match.group(4))
+        tax_rate = _parse_amount(match.group(5)) if match.group(5) else None
+        tax_amount = _parse_amount(match.group(6)) if match.group(6) else None
 
         if desc and (qty is not None or amount is not None):
             line_items.append({
@@ -467,6 +487,8 @@ def _extract_line_items(text: str) -> list[dict]:
                 "quantity": qty,
                 "unit_price": unit_price,
                 "amount": amount,
+                "tax_rate": tax_rate,
+                "tax_amount": tax_amount,
                 "item_order": i,
             })
 

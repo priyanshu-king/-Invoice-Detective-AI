@@ -155,6 +155,175 @@ def test_invoice_activity_tracks_changes_and_is_workspace_scoped(api_client):
     assert isolated.status_code == 404
 
 
+def test_failed_extraction_can_be_retried_without_overwriting_corrections(
+    api_client, monkeypatch, tmp_path
+):
+    monkeypatch.setattr(settings, "TESSERACT_PATH", str(tmp_path / "missing-tesseract.exe"))
+    document = fitz.open()
+    document.new_page()
+    blank_pdf = document.tobytes()
+    document.close()
+
+    uploaded = api_client.post(
+        "/api/invoices/upload",
+        files={"file": ("scanned-invoice.pdf", blank_pdf, "application/pdf")},
+    )
+    assert uploaded.status_code == 200, uploaded.text
+    invoice = uploaded.json()
+    assert invoice["processing_status"] == "failed"
+    assert invoice["processing_attempts"] == 1
+    assert invoice["last_processing_attempt_at"] is not None
+
+    corrected = api_client.patch(
+        f"/api/invoices/{invoice['id']}",
+        json={"vendor_name": "Manually Corrected Vendor"},
+    )
+    assert corrected.status_code == 200, corrected.text
+
+    retry = api_client.post(f"/api/invoices/{invoice['id']}/retry-extraction")
+    assert retry.status_code == 200, retry.text
+    result = retry.json()
+    assert result["processing_status"] == "failed"
+    assert result["processing_attempts"] == 2
+    assert result["vendor_name"] == "Manually Corrected Vendor"
+    assert "Tesseract" in result["processing_error"]
+
+    other_workspace = api_client.post(
+        "/api/auth/register",
+        json={
+            "email": "retry-other-workspace@example.test",
+            "password": "another-local-test-password",
+            "workspace_name": "Separate retry workspace",
+        },
+    )
+    assert other_workspace.status_code == 201
+    cross_workspace_retry = api_client.post(
+        f"/api/invoices/{invoice['id']}/retry-extraction",
+        headers={"Authorization": f"Bearer {other_workspace.json()['access_token']}"},
+    )
+    assert cross_workspace_retry.status_code == 404
+
+    completed_upload = api_client.post(
+        "/api/invoices/upload",
+        files={"file": ("text-invoice.pdf", make_invoice_pdf("RETRY-1"), "application/pdf")},
+    )
+    assert completed_upload.status_code == 200, completed_upload.text
+    conflict = api_client.post(
+        f"/api/invoices/{completed_upload.json()['id']}/retry-extraction"
+    )
+    assert conflict.status_code == 409
+
+
+def test_invoice_risk_analysis_is_explainable_and_workspace_scoped(api_client):
+    uploaded = api_client.post(
+        "/api/invoices/upload",
+        files={
+            "file": (
+                "risk-analysis.pdf",
+                make_invoice_pdf("RISK-1", total="120.00"),
+                "application/pdf",
+            )
+        },
+    )
+    assert uploaded.status_code == 200, uploaded.text
+    invoice = uploaded.json()
+    invoice_id = invoice["id"]
+    assert invoice["risk_analysis"]["score"] > 0
+    assert invoice["risk_analysis"]["analysis_mode"] == "deterministic"
+    assert invoice["findings"][0]["risk_category"]
+    assert invoice["findings"][0]["confidence_score"] == 1
+
+    analysis = api_client.get(f"/api/invoices/{invoice_id}/risk-analysis")
+    assert analysis.status_code == 200, analysis.text
+    result = analysis.json()
+    assert result["invoice_id"] == invoice_id
+    assert result["factors"][0]["evidence"]
+    assert result["factors"][0]["recommended_action"]
+    assert "not a fraud determination" in result["explanation"]
+
+    other_workspace = api_client.post(
+        "/api/auth/register",
+        json={
+            "email": "risk-other-workspace@example.test",
+            "password": "another-local-test-password",
+            "workspace_name": "Separate risk workspace",
+        },
+    )
+    assert other_workspace.status_code == 201
+    isolated = api_client.get(
+        f"/api/invoices/{invoice_id}/risk-analysis",
+        headers={"Authorization": f"Bearer {other_workspace.json()['access_token']}"},
+    )
+    assert isolated.status_code == 404
+
+
+def test_invoice_review_decisions_persist_notes_and_append_activity(api_client):
+    uploaded = api_client.post(
+        "/api/invoices/upload",
+        files={
+            "file": (
+                "review-decision.pdf",
+                make_invoice_pdf("REVIEW-1"),
+                "application/pdf",
+            )
+        },
+    )
+    assert uploaded.status_code == 200, uploaded.text
+    invoice_id = uploaded.json()["id"]
+
+    approved = api_client.post(
+        f"/api/invoices/{invoice_id}/review-decision",
+        json={"decision": "approved", "review_note": "Checked against the purchase order."},
+    )
+    assert approved.status_code == 200, approved.text
+    assert approved.json()["review_status"] == "approved"
+    assert approved.json()["is_confirmed"] is True
+    assert "Checked against the purchase order." in approved.json()["notes"]
+
+    rejected = api_client.post(
+        f"/api/invoices/{invoice_id}/review-decision",
+        json={"decision": "rejected", "review_note": "Tax evidence is incomplete."},
+    )
+    assert rejected.status_code == 200, rejected.text
+    assert rejected.json()["review_status"] == "rejected"
+    assert rejected.json()["is_confirmed"] is False
+    assert "Checked against the purchase order." in rejected.json()["notes"]
+    assert "Tax evidence is incomplete." in rejected.json()["notes"]
+
+    activity = api_client.get(f"/api/invoices/{invoice_id}/activity")
+    assert activity.status_code == 200
+    assert [item["event_type"] for item in activity.json()["items"][:2]] == [
+        "invoice_rejected",
+        "invoice_approved",
+    ]
+
+    report = api_client.get("/api/reports/summary?review_status=rejected")
+    assert report.status_code == 200
+    assert report.json()["invoice_count"] == 1
+
+    invalid_decision = api_client.post(
+        f"/api/invoices/{invoice_id}/review-decision",
+        json={"decision": "needs_review"},
+    )
+    assert invalid_decision.status_code == 422
+
+    other_workspace = api_client.post(
+        "/api/auth/register",
+        json={
+            "email": "review-other-workspace@example.test",
+            "password": "another-local-test-password",
+            "workspace_name": "Separate review workspace",
+        },
+    )
+    assert other_workspace.status_code == 201
+    cross_workspace = api_client.post(
+        f"/api/invoices/{invoice_id}/review-decision",
+        json={"decision": "approved"},
+        headers={"Authorization": f"Bearer {other_workspace.json()['access_token']}"},
+    )
+    assert cross_workspace.status_code == 404
+
+
 def test_workspace_settings_are_saved_and_returned_from_database(api_client):
     defaults = api_client.get("/api/settings")
     assert defaults.status_code == 200
@@ -442,11 +611,16 @@ def test_upload_edit_duplicates_history_csv_and_delete(api_client, tmp_path):
             "vendor_name": "Northwind Corrected",
             "total_amount": 125,
             "discount_amount": 5,
+            "tax_amount": 18,
+            "cgst_amount": 9,
+            "sgst_amount": 9,
             "line_items": [{
                 "description": "Service",
                 "quantity": 2,
                 "unit_price": 10,
                 "amount": 25,
+                "tax_rate": 18,
+                "tax_amount": 4.5,
                 "item_order": 0,
             }],
         },
@@ -456,7 +630,12 @@ def test_upload_edit_duplicates_history_csv_and_delete(api_client, tmp_path):
     assert corrected["vendor_name"] == "Northwind Corrected"
     assert corrected["total_amount"] == 125
     assert corrected["discount_amount"] == 5
+    assert corrected["tax_amount"] == 18
+    assert corrected["cgst_amount"] == 9
+    assert corrected["sgst_amount"] == 9
     assert corrected["line_items"][0]["amount"] == 25
+    assert corrected["line_items"][0]["tax_rate"] == 18
+    assert corrected["line_items"][0]["tax_amount"] == 4.5
     assert any(item["finding_type"] == "arithmetic_error" for item in corrected["findings"])
     assert corrected["uploaded_at"] == corrected["created_at"]
     assert corrected["processing_status"] == "completed"

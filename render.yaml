@@ -1,0 +1,61 @@
+services:
+  - type: web
+    name: invoice-detective-api
+    runtime: docker
+    plan: free
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /health
+    envVars:
+      - key: APP_ENV
+        value: production
+      - key: DEBUG
+        value: "false"
+      - key: ALLOW_PUBLIC_AUTH
+        value: "true"
+      - key: SEED_DEMO_DATA
+        value: "false"
+      - key: STORAGE_BACKEND
+        value: local
+      - key: UPLOAD_DIR
+        value: /srv/app/uploads
+      - key: REPORT_DIR
+        value: /srv/app/reports
+      - key: DB_BACKUP_DIR
+        value: /srv/app/database_backups
+      - key: RAZORPAY_MODE
+        value: test
+      - key: RAZORPAY_LIVE_APPROVED
+        value: "false"
+      # Render Free blocks outbound SMTP ports 25/465/587.
+      # Use Resend (free HTTPS email API, 3000 emails/mo) on Render Free.
+      - key: EMAIL_PROVIDER
+        value: resend
+      # Configure these secrets and deployment URLs in Render Dashboard (never commit secrets)
+      - key: APP_SECRET_KEY
+        generateValue: true
+      - key: DATABASE_URL
+        sync: false
+      - key: FRONTEND_BASE_URL
+        sync: false
+      - key: CORS_ORIGINS
+        sync: false
+      - key: CORS_ORIGIN_REGEX
+        sync: false
+      - key: PLATFORM_ADMIN_EMAILS
+        sync: false
+      - key: EMAIL_FROM
+        sync: false
+      - key: ADMIN_EMAIL
+        sync: false
+      - key: SUPPORT_EMAIL
+        sync: false
+      - key: BILLING_EMAIL
+        sync: false
+      - key: RESEND_API_KEY
+        sync: false
+      - key: RAZORPAY_KEY_ID
+        sync: false
+      - key: RAZORPAY_KEY_SECRET
+        sync: false
+      - key: RAZORPAY_WEBHOOK_SECRET
+        sync: false

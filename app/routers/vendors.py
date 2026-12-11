@@ -11,6 +11,7 @@ from sqlalchemy.orm import Session, selectinload
 from app.database import get_db
 from app.models import DuplicateDetection, Invoice
 from app.security import AuthenticatedPrincipal, get_current_principal
+from app.services.intelligence import analyze_invoice_risk
 
 
 router = APIRouter(prefix="/vendors", tags=["vendors"])
@@ -50,12 +51,17 @@ def list_vendor_intelligence(
             "invoice_count": 0,
             "invoice_ids": [],
             "total_value_by_currency": defaultdict(lambda: Decimal("0.00")),
+            "invoice_value_counts_by_currency": defaultdict(int),
             "invoice_frequency": defaultdict(int),
             "findings_by_severity": defaultdict(int),
             "recent_findings": [],
             "price_history": defaultdict(list),
             "duplicate_matches": 0,
             "recent_invoices": [],
+            "risk_scores": [],
+            "highest_risk_score": 0,
+            "highest_risk_category": "Low Risk",
+            "risk_invoice_count": 0,
         })
 
         vendor["invoice_count"] += 1
@@ -63,10 +69,18 @@ def list_vendor_intelligence(
         if invoice.total_amount is not None:
             currency = (invoice.currency or "INR").upper()
             vendor["total_value_by_currency"][currency] += Decimal(str(invoice.total_amount))
+            vendor["invoice_value_counts_by_currency"][currency] += 1
         if invoice.invoice_date:
             vendor["invoice_frequency"][invoice.invoice_date.strftime("%Y-%m")] += 1
 
         vendor["duplicate_matches"] += duplicate_counts.get(invoice.id, 0)
+        risk = analyze_invoice_risk(invoice, invoice.findings or [])
+        vendor["risk_scores"].append(risk["score"])
+        if risk["score"] >= 45:
+            vendor["risk_invoice_count"] += 1
+        if risk["score"] >= vendor["highest_risk_score"]:
+            vendor["highest_risk_score"] = risk["score"]
+            vendor["highest_risk_category"] = risk["category"]
         for finding in invoice.findings or []:
             severity = (finding.severity or "unknown").lower()
             vendor["findings_by_severity"][severity] += 1
@@ -99,6 +113,8 @@ def list_vendor_intelligence(
             "currency": invoice.currency,
             "total_amount": float(invoice.total_amount) if invoice.total_amount is not None else None,
             "review_status": invoice.review_status,
+            "risk_score": risk["score"],
+            "risk_category": risk["category"],
         })
 
     results = []
@@ -124,6 +140,26 @@ def list_vendor_intelligence(
                 {"currency": currency, "amount": round(float(amount), 2)}
                 for currency, amount in sorted(vendor["total_value_by_currency"].items())
             ],
+            "average_value_by_currency": [
+                {
+                    "currency": currency,
+                    "amount": round(
+                        float(amount / vendor["invoice_value_counts_by_currency"][currency]), 2
+                    ),
+                }
+                for currency, amount in sorted(vendor["total_value_by_currency"].items())
+                if vendor["invoice_value_counts_by_currency"][currency]
+            ],
+            "average_risk_score": round(
+                sum(vendor["risk_scores"]) / len(vendor["risk_scores"]), 1
+            ) if vendor["risk_scores"] else 0,
+            "highest_risk_score": vendor["highest_risk_score"],
+            "highest_risk_category": vendor["highest_risk_category"],
+            "risk_invoice_count": vendor["risk_invoice_count"],
+            "risk_basis": (
+                "Derived from stored deterministic audit findings; it prioritizes review "
+                "and is not a fraud determination or clearance."
+            ),
             "invoice_frequency": [
                 {"month": month, "count": count}
                 for month, count in sorted(vendor["invoice_frequency"].items())

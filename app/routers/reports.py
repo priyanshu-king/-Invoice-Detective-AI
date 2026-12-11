@@ -20,7 +20,7 @@ from app.utils.csv_export import sanitize_csv_cell
 
 
 router = APIRouter(prefix="/reports", tags=["reports"])
-REVIEW_STATUSES = {"needs_review", "reviewed", "resolved"}
+REVIEW_STATUSES = {"needs_review", "reviewed", "resolved", "approved", "rejected"}
 REPORT_TYPES = {
     "invoice_summary",
     "monthly_audit",

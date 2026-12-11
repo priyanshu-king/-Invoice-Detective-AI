@@ -21,6 +21,8 @@ class LineItemBase(BaseModel):
     quantity: Optional[Decimal] = Field(None, ge=0, max_digits=20, decimal_places=6, allow_inf_nan=False)
     unit_price: Optional[Decimal] = Field(None, ge=0, max_digits=20, decimal_places=4, allow_inf_nan=False)
     amount: Optional[Decimal] = Field(None, ge=0, max_digits=20, decimal_places=4, allow_inf_nan=False)
+    tax_rate: Optional[Decimal] = Field(None, ge=0, le=100, max_digits=7, decimal_places=4, allow_inf_nan=False)
+    tax_amount: Optional[Decimal] = Field(None, ge=0, max_digits=20, decimal_places=4, allow_inf_nan=False)
     item_order: int = Field(0, ge=0)
 
 
@@ -48,6 +50,8 @@ class FindingResponse(BaseModel):
     related_invoice_id: Optional[int] = None
     finding_type: str
     severity: str
+    risk_category: str = "Low Risk"
+    confidence_score: float = 1.0
     title: str
     description: str
     suggested_action: str
@@ -78,6 +82,9 @@ class InvoiceBase(BaseModel):
     vendor_address: Optional[str] = None
     subtotal: Optional[Decimal] = Field(None, max_digits=20, decimal_places=4, allow_inf_nan=False)
     tax_amount: Optional[Decimal] = Field(None, max_digits=20, decimal_places=4, allow_inf_nan=False)
+    cgst_amount: Optional[Decimal] = Field(None, max_digits=20, decimal_places=4, allow_inf_nan=False)
+    sgst_amount: Optional[Decimal] = Field(None, max_digits=20, decimal_places=4, allow_inf_nan=False)
+    igst_amount: Optional[Decimal] = Field(None, max_digits=20, decimal_places=4, allow_inf_nan=False)
     tax_rate: Optional[Decimal] = Field(None, ge=0, le=100, max_digits=7, decimal_places=4, allow_inf_nan=False)
     discount_amount: Optional[Decimal] = Field(None, ge=0, max_digits=20, decimal_places=4, allow_inf_nan=False)
     total_amount: Optional[Decimal] = Field(None, max_digits=20, decimal_places=4, allow_inf_nan=False)
@@ -106,13 +113,24 @@ class InvoiceUpdate(BaseModel):
     vendor_address: Optional[str] = Field(None, max_length=5000)
     subtotal: Optional[Decimal] = Field(None, max_digits=20, decimal_places=4, allow_inf_nan=False)
     tax_amount: Optional[Decimal] = Field(None, max_digits=20, decimal_places=4, allow_inf_nan=False)
+    cgst_amount: Optional[Decimal] = Field(None, max_digits=20, decimal_places=4, allow_inf_nan=False)
+    sgst_amount: Optional[Decimal] = Field(None, max_digits=20, decimal_places=4, allow_inf_nan=False)
+    igst_amount: Optional[Decimal] = Field(None, max_digits=20, decimal_places=4, allow_inf_nan=False)
     tax_rate: Optional[Decimal] = Field(None, ge=0, le=100, max_digits=7, decimal_places=4, allow_inf_nan=False)
     discount_amount: Optional[Decimal] = Field(None, ge=0, max_digits=20, decimal_places=4, allow_inf_nan=False)
     total_amount: Optional[Decimal] = Field(None, max_digits=20, decimal_places=4, allow_inf_nan=False)
     gstin: Optional[str] = Field(None, max_length=15)
     notes: Optional[str] = Field(None, max_length=5000)
-    review_status: Optional[str] = Field(None, pattern=r"^(needs_review|reviewed|resolved)$")
+    review_status: Optional[str] = Field(
+        None, pattern=r"^(needs_review|reviewed|resolved|approved|rejected)$"
+    )
     line_items: Optional[list[LineItemCreate]] = Field(None, max_length=500)
+
+
+class InvoiceReviewDecision(BaseModel):
+    """Human decision and optional note for an invoice review."""
+    decision: Literal["approved", "rejected"]
+    review_note: Optional[str] = Field(None, max_length=2000)
 
 
 class InvoiceResponse(InvoiceBase):
@@ -128,6 +146,8 @@ class InvoiceResponse(InvoiceBase):
     extraction_method: Optional[str] = None
     processing_status: str = "completed"
     processing_error: Optional[str] = None
+    processing_attempts: int = 1
+    last_processing_attempt_at: Optional[datetime] = None
     review_status: str = "needs_review"
     is_confirmed: bool = False
     is_demo: bool = False
@@ -136,6 +156,7 @@ class InvoiceResponse(InvoiceBase):
     updated_at: datetime
     line_items: list[LineItemResponse] = []
     findings: list[FindingResponse] = []
+    risk_analysis: dict[str, Any] = Field(default_factory=dict)
 
     model_config = ConfigDict(from_attributes=True)
 
@@ -333,11 +354,15 @@ class AuthenticatedUserResponse(BaseModel):
     id: int
     email: str
     role: str
+    email_verified: bool = False
+    is_platform_admin: bool = False
 
 
 class AuthenticatedWorkspaceResponse(BaseModel):
     id: int
     name: str
+    plan_code: str = "free"
+    subscription_status: str = "active"
 
 
 class AuthResponse(BaseModel):
@@ -362,6 +387,7 @@ class WorkspaceSettingsUpdate(BaseModel):
     notify_duplicate_detection: bool = True
     notify_failed_upload: bool = True
     notify_review_reminders: bool = False
+    retention_days: Optional[int] = Field(None, ge=30, le=3650)
     profile_display_name: str = Field("", max_length=100)
     appearance: str = Field("light", pattern=r"^(light|dark|system)$")
 
@@ -415,3 +441,108 @@ class PurgeConfirmation(BaseModel):
     """Double confirmation for data purge."""
     confirm: bool = False
     confirm_text: str = ""
+
+
+class VerifyEmailRequest(BaseModel):
+    token: str = Field(..., min_length=10, max_length=256)
+
+
+class ForgotPasswordRequest(BaseModel):
+    email: str = Field(..., min_length=3, max_length=254)
+
+    @field_validator("email")
+    @classmethod
+    def normalize_email(cls, value: str) -> str:
+        normalized = value.strip().lower()
+        if not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", normalized):
+            raise ValueError("Enter a valid email address.")
+        return normalized
+
+
+class ResetPasswordRequest(BaseModel):
+    token: str = Field(..., min_length=10, max_length=256)
+    new_password: str = Field(..., min_length=12, max_length=128)
+
+
+class ContactEnquiryCreate(BaseModel):
+    name: str = Field(..., min_length=2, max_length=120)
+    email: str = Field(..., min_length=3, max_length=254)
+    company: Optional[str] = Field(None, max_length=160)
+    category: Literal[
+        "contact",
+        "demo_request",
+        "support",
+        "pricing_enquiry",
+        "general",
+        "billing",
+        "security",
+        "sales",
+    ] = "contact"
+    subject: str = Field(..., min_length=3, max_length=200)
+    message: str = Field(..., min_length=10, max_length=4000)
+    plan_interest: Optional[str] = Field(None, max_length=64)
+    monthly_invoice_volume: Optional[str] = Field(None, max_length=64)
+    website: Optional[str] = Field(None, max_length=200)
+    form_started_at: Optional[int] = None
+
+    @field_validator("email")
+    @classmethod
+    def normalize_contact_email(cls, value: str) -> str:
+        if "\r" in value or "\n" in value or "\x00" in value:
+            raise ValueError("Invalid characters in email address.")
+        normalized = value.strip().lower()
+        if ".." in normalized or not re.fullmatch(r"[^@\s]+@[^@\s]+\.[a-z]{2,}", normalized):
+            raise ValueError("Enter a valid email address.")
+        return normalized
+
+    @field_validator("name", "subject")
+    @classmethod
+    def trim_single_line(cls, value: str) -> str:
+        if "\r" in value or "\n" in value or "\x00" in value:
+            raise ValueError("Line breaks are not allowed in this field.")
+        trimmed = value.strip()
+        if not trimmed:
+            raise ValueError("This field cannot be empty.")
+        return trimmed
+
+    @field_validator("message")
+    @classmethod
+    def trim_and_check_message(cls, value: str) -> str:
+        trimmed = value.strip()
+        if not trimmed:
+            raise ValueError("This field cannot be empty.")
+        urls = re.findall(r"https?://", trimmed, flags=re.IGNORECASE)
+        if len(urls) > 5:
+            raise ValueError("Message contains too many links.")
+        return trimmed
+
+
+class WorkspaceMemberRoleUpdate(BaseModel):
+    role: Literal["owner", "admin", "reviewer", "viewer"]
+
+
+class WorkspaceDeleteRequest(BaseModel):
+    confirm_workspace_name: str = Field(..., min_length=1, max_length=100)
+
+
+class BillingOrderCreate(BaseModel):
+    plan_code: Literal["starter", "finance_team", "business"]
+    billing_cycle: Literal["monthly", "yearly"] = "monthly"
+
+
+class BillingVerifyRequest(BaseModel):
+    razorpay_order_id: str = Field(..., min_length=4, max_length=80)
+    razorpay_payment_id: str = Field(..., min_length=4, max_length=80)
+    razorpay_signature: str = Field(..., min_length=16, max_length=256)
+
+
+class AdminEnquiryUpdate(BaseModel):
+    status: Literal["open", "in_progress", "resolved", "closed"]
+    admin_note: Optional[str] = Field(None, max_length=2000)
+
+
+class AdminSubscriptionUpdate(BaseModel):
+    plan_code: Literal["free", "starter", "finance_team", "business"]
+    billing_cycle: Literal["monthly", "yearly"] = "monthly"
+    status: Literal["active", "cancelled", "past_due", "refunded"]
+

@@ -21,10 +21,12 @@ from app.services.detection import (
     check_arithmetic,
     check_duplicate_number,
     check_potential_duplicates,
+    check_tax_components,
     normalize_invoice_number,
     run_all_checks,
 )
 from app.services.extraction import extract_text_from_image, extract_text_from_pdf, parse_invoice_text
+from app.services.intelligence import AIProviderError, analyze_invoice_risk
 from app.utils.csv_export import generate_invoice_report_csv
 from app.utils.file_handler import delete_stored_file, validate_file
 
@@ -136,6 +138,31 @@ def test_explicit_tax_rates_parse_and_combined_cgst_sgst():
     )
     assert parsed["tax_rate"] == 18.0
     assert parsed["tax_amount"] == 18.0
+    assert parsed["cgst_amount"] == 9.0
+    assert parsed["sgst_amount"] == 9.0
+    assert parsed["igst_amount"] is None
+
+    integrated = parse_invoice_text(
+        "Vendor: Northwind\nSubtotal: 100.00\nIGST 18%: 18.00\nTotal: 118.00"
+    )
+    assert integrated["igst_amount"] == 18.0
+    assert integrated["tax_amount"] == 18.0
+
+    partial_components = parse_invoice_text(
+        "Vendor: Northwind\nSubtotal: 100.00\nCGST 9%: 9.00\nTotal Tax: 18.00"
+    )
+    assert partial_components["cgst_amount"] == 9.0
+    assert partial_components["tax_amount"] == 18.0
+
+    line_item = parse_invoice_text(
+        "Vendor: Northwind\n"
+        "Service Plan 2 50.00 100.00 18% 18.00\n"
+        "Subtotal: 100.00\nIGST 18%: 18.00\nTotal: 118.00"
+    )["line_items"][0]
+    assert line_item["description"] == "Service Plan"
+    assert line_item["amount"] == 100
+    assert line_item["tax_rate"] == 18
+    assert line_item["tax_amount"] == 18
 
     tax_only = parse_invoice_text("Vendor: Northwind\nSubtotal: 100.00\nTax Rate: 10%\nTax: 10.00")
     assert tax_only["tax_rate"] == 10.0
@@ -181,6 +208,42 @@ def test_duplicate_number_detection(db_session):
     findings = check_duplicate_number(second, db_session)
     assert findings
     assert findings[0].finding_type == "duplicate_number"
+    assert findings[0].severity == "high"
+    assert json.loads(findings[0].evidence)["match_type"] == "vendor_number_currency_amount"
+
+
+def test_reused_invoice_number_with_different_currency_or_total_is_not_exact_duplicate(db_session):
+    existing = Invoice(
+        file_hash="same-number-existing",
+        original_filename="existing.pdf",
+        stored_filename="existing.pdf",
+        file_size=100,
+        file_type=".pdf",
+        vendor_name="Acme, Inc.",
+        invoice_number="INV-500",
+        currency="USD",
+        total_amount=Decimal("100.00"),
+    )
+    incoming = Invoice(
+        file_hash="same-number-incoming",
+        original_filename="incoming.pdf",
+        stored_filename="incoming.pdf",
+        file_size=100,
+        file_type=".pdf",
+        vendor_name="Acme Inc",
+        invoice_number="Invoice # INV-500",
+        currency="INR",
+        total_amount=Decimal("101.00"),
+    )
+    db_session.add_all([existing, incoming])
+    db_session.flush()
+
+    finding = check_duplicate_number(incoming, db_session)[0]
+    evidence = json.loads(finding.evidence)
+    assert finding.severity == "medium"
+    assert finding.title == "Invoice Number Reused with Different Details"
+    assert evidence["mismatched_fields"] == ["currency", "total_amount"]
+    assert evidence["confidence"] == 0.55
 
 
 def test_arithmetic_mismatch_detection(db_session):
@@ -301,6 +364,83 @@ def test_tax_discrepancy_and_vendor_amount_outlier_are_review_findings(db_sessio
     assert "review signal" in findings_by_type["unusual_amount"].description
 
 
+def test_tax_components_reconcile_and_report_mismatch(db_session):
+    invoice = Invoice(
+        file_hash="tax-components",
+        original_filename="tax-components.pdf",
+        stored_filename="tax-components.pdf",
+        file_size=100,
+        file_type=".pdf",
+        tax_amount=19,
+        cgst_amount=9,
+        sgst_amount=9,
+    )
+    db_session.add(invoice)
+    db_session.flush()
+
+    assert check_tax_components(invoice) == []
+
+    invoice.tax_amount = Decimal("21.00")
+    findings = check_tax_components(invoice)
+    assert len(findings) == 1
+    assert findings[0].finding_type == "tax_component_mismatch"
+    assert json.loads(findings[0].evidence)["difference"] == 3
+
+
+def test_invoice_risk_score_is_explainable_configurable_and_falls_back():
+    invoice = Invoice(
+        id=123,
+        file_hash="risk-test",
+        original_filename="risk.pdf",
+        stored_filename="risk.pdf",
+        file_size=100,
+        file_type=".pdf",
+        currency="USD",
+    )
+    findings = [
+        Finding(
+            invoice_id=123,
+            finding_type="duplicate_number",
+            severity="high",
+            title="Conflicting invoice number",
+            description="The same invoice number has conflicting totals.",
+            suggested_action="Review both invoices.",
+            evidence=json.dumps({"confidence": 0.5, "prior_total": 100, "current_total": 250}),
+        ),
+        Finding(
+            invoice_id=123,
+            finding_type="tax_calculation_mismatch",
+            severity="medium",
+            title="Tax differs from stated rate",
+            description="The recorded tax differs from the stated calculation.",
+            suggested_action="Check the source invoice.",
+            evidence=json.dumps({"difference": 12}),
+        ),
+    ]
+
+    analysis = analyze_invoice_risk(
+        invoice,
+        findings,
+        weights={"low": 8, "medium": 22, "high": 40, "critical": 55},
+    )
+    assert analysis["score"] == 42
+    assert analysis["category"] == "Medium Risk"
+    assert analysis["analysis_mode"] == "deterministic"
+    assert analysis["provider_status"] == "not_configured"
+    assert [factor["contribution"] for factor in analysis["factors"]] == [20, 22]
+    assert analysis["factors"][0]["evidence"]["current_total"] == 250
+    assert analysis["factors"][0]["recommended_action"] == "Review both invoices."
+
+    class FailingProvider:
+        def analyze(self, invoice_context):
+            raise AIProviderError("Provider unavailable")
+
+    fallback = analyze_invoice_risk(invoice, findings, provider=FailingProvider())
+    assert fallback["score"] == analysis["score"]
+    assert fallback["provider_status"] == "fallback"
+    assert fallback["ai_insights"] == []
+
+
 def test_line_item_quantity_price_mismatch_is_evidence_based(db_session):
     invoice = Invoice(
         file_hash="line-item-test",
@@ -317,6 +457,8 @@ def test_line_item_quantity_price_mismatch_is_evidence_based(db_session):
         quantity=3,
         unit_price=10,
         amount=25,
+        tax_rate=18,
+        tax_amount=10,
     ))
     db_session.flush()
 
@@ -324,6 +466,8 @@ def test_line_item_quantity_price_mismatch_is_evidence_based(db_session):
     line_finding = next(item for item in findings if "Line Item Calculation" in item.title)
     assert json.loads(line_finding.evidence)["expected_amount"] == 30
     assert line_finding.affected_fields == '["line_items"]'
+    tax_finding = next(item for item in findings if item.finding_type == "line_item_tax_mismatch")
+    assert json.loads(tax_finding.evidence)["expected_tax"] == 4.5
 
 
 def test_stored_file_deletion_rejects_path_traversal(tmp_path):
@@ -358,22 +502,83 @@ def test_additive_sqlite_migration_preserves_existing_rows(tmp_path, monkeypatch
         connection.execute(text("CREATE TABLE findings (id INTEGER PRIMARY KEY)"))
 
     monkeypatch.setattr(database, "engine", legacy_engine)
+    monkeypatch.setattr(database.settings, "DB_BACKUP_DIR", str(tmp_path / "backups"))
     database.init_db()
     database.init_db()
 
     with legacy_engine.connect() as connection:
         invoice = connection.execute(text(
             "SELECT id, legacy_value, processing_status, processing_error, tax_rate, "
-            "vendor_address, discount_amount "
+            "vendor_address, discount_amount, cgst_amount, sgst_amount, igst_amount "
             "FROM invoices WHERE id = 7"
         )).one()
-        assert invoice == (7, "keep-me", "completed", None, None, None, None)
+        assert invoice == (7, "keep-me", "completed", None, None, None, None, None, None, None)
+        invoice_columns = {
+            column["name"] for column in inspect(connection).get_columns("invoices")
+        }
+        assert {"processing_attempts", "last_processing_attempt_at"}.issubset(invoice_columns)
         assert "suggested_action" in {column["name"] for column in inspect(connection).get_columns("findings")}
         assert connection.execute(text(
             "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'duplicate_detections'"
         )).first()
+        line_item_columns = {
+            column["name"] for column in inspect(connection).get_columns("line_items")
+        }
+        assert {"tax_rate", "tax_amount"}.issubset(line_item_columns)
 
     legacy_engine.dispose()
+
+
+def test_versioned_migration_snapshots_legacy_database_and_preserves_rows(tmp_path):
+    from app.database import upgrade_database
+
+    database_path = tmp_path / "versioned-legacy.db"
+    legacy_engine = create_engine(f"sqlite:///{database_path}")
+    with legacy_engine.begin() as connection:
+        connection.execute(text(
+            "CREATE TABLE invoices (id INTEGER PRIMARY KEY, legacy_value TEXT)"
+        ))
+        connection.execute(text(
+            "INSERT INTO invoices (id, legacy_value) VALUES (9, 'keep-this-record')"
+        ))
+
+    backup_dir = tmp_path / "backups"
+    try:
+        upgrade_database(legacy_engine, backup_dir=backup_dir)
+        upgrade_database(legacy_engine, backup_dir=backup_dir)
+        with legacy_engine.connect() as connection:
+            row = connection.execute(text(
+                "SELECT id, legacy_value, processing_status FROM invoices WHERE id = 9"
+            )).one()
+            revision = connection.execute(text(
+                "SELECT version_num FROM alembic_version"
+            )).scalar_one()
+            invoice_columns = {
+                column["name"] for column in inspect(connection).get_columns("invoices")
+            }
+            line_item_columns = {
+                column["name"] for column in inspect(connection).get_columns("line_items")
+            }
+            invoice_columns = {
+                column["name"] for column in inspect(connection).get_columns("invoices")
+            }
+            table_names = set(inspect(connection).get_table_names())
+            assert connection.execute(text("PRAGMA integrity_check")).scalar_one() == "ok"
+        backups = list(backup_dir.glob("*.db"))
+        assert row == (9, "keep-this-record", "completed")
+        assert revision == "0005_saas_platform"
+        assert {"workspace_subscriptions", "audit_logs"}.issubset(table_names)
+        assert {"cgst_amount", "sgst_amount", "igst_amount"}.issubset(invoice_columns)
+        assert {"tax_rate", "tax_amount"}.issubset(line_item_columns)
+        assert {"processing_attempts", "last_processing_attempt_at"}.issubset(invoice_columns)
+        assert len(backups) == 1
+        with create_engine(f"sqlite:///{backups[0]}").connect() as connection:
+            assert connection.execute(text("PRAGMA integrity_check")).scalar_one() == "ok"
+            assert connection.execute(text(
+                "SELECT id, legacy_value FROM invoices WHERE id = 9"
+            )).one() == (9, "keep-this-record")
+    finally:
+        legacy_engine.dispose()
 
 
 def test_invoice_record_persists_after_reopening_sqlite(tmp_path):
@@ -419,6 +624,7 @@ def test_fastapi_startup_initializes_database_and_health_endpoints(tmp_path, mon
     monkeypatch.setattr(main_module, "UPLOAD_DIR", upload_dir)
     monkeypatch.setattr(main_module, "REPORT_DIR", report_dir)
     monkeypatch.setattr(main_module.settings, "SEED_DEMO_DATA", False)
+    monkeypatch.setattr(database.settings, "DB_BACKUP_DIR", str(tmp_path / "backups"))
 
     try:
         with TestClient(main_module.app) as client:
@@ -736,6 +942,12 @@ def test_vendor_intelligence_uses_workspace_invoice_data_only():
         assert vendor["name"].strip().casefold() == "acme ltd"
         assert vendor["invoice_count"] == 2
         assert vendor["total_value_by_currency"] == [{"currency": "INR", "amount": 300.0}]
+        assert vendor["average_value_by_currency"] == [{"currency": "INR", "amount": 150.0}]
+        assert vendor["average_risk_score"] == 11
+        assert vendor["highest_risk_score"] == 22
+        assert vendor["highest_risk_category"] == "Medium Risk"
+        assert vendor["risk_invoice_count"] == 0
+        assert "not a fraud determination" in vendor["risk_basis"]
         assert vendor["invoice_frequency"] == [
             {"month": "2026-01", "count": 1},
             {"month": "2026-02", "count": 1},

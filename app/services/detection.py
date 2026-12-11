@@ -77,6 +77,7 @@ def run_all_checks(invoice: Invoice, db: Session, tolerance: float = DEFAULT_ROU
     findings.extend(check_potential_duplicates(invoice, db))
     findings.extend(check_arithmetic(invoice, db, tolerance))
     findings.extend(check_tax_calculation(invoice, tolerance))
+    findings.extend(check_tax_components(invoice, tolerance))
     findings.extend(check_missing_fields(invoice))
     findings.extend(check_suspicious_amounts(invoice))
     findings.extend(check_unusual_amounts(invoice, db))
@@ -145,7 +146,7 @@ def check_duplicate_hash(invoice: Invoice, db: Session) -> list[Finding]:
 
 
 def check_duplicate_number(invoice: Invoice, db: Session) -> list[Finding]:
-    """Check for same vendor + normalized invoice number."""
+    """Flag reused vendor invoice numbers, separating exact matches from conflicts."""
     findings = []
 
     if not invoice.invoice_number or not invoice.vendor_name:
@@ -167,25 +168,62 @@ def check_duplicate_number(invoice: Invoice, db: Session) -> list[Finding]:
         if (candidate.vendor_name and
             normalize_vendor_name(candidate.vendor_name) == normalized_vendor and
             normalize_invoice_number(candidate.invoice_number) == normalized):
+            invoice_currency = (invoice.currency or "").strip().upper()
+            candidate_currency = (candidate.currency or "").strip().upper()
+            currency_match = bool(invoice_currency) and invoice_currency == candidate_currency
+            amount_match = (
+                invoice.total_amount is not None
+                and candidate.total_amount is not None
+                and _decimal(invoice.total_amount) == _decimal(candidate.total_amount)
+            )
+            exact_match = currency_match and amount_match
+            mismatched_fields = []
+            if not currency_match:
+                mismatched_fields.append("currency")
+            if not amount_match:
+                mismatched_fields.append("total_amount")
+            affected_fields = ["invoice_number", "vendor_name", *mismatched_fields]
 
             findings.append(Finding(
                 invoice_id=invoice.id,
                 related_invoice_id=candidate.id,
                 finding_type="duplicate_number",
-                severity="high",
-                title="Duplicate Invoice Number from Same Vendor",
+                severity="high" if exact_match else "medium",
+                title=(
+                    "Duplicate Invoice Number from Same Vendor"
+                    if exact_match
+                    else "Invoice Number Reused with Different Details"
+                ),
                 description=(
                     f"Invoice number '{invoice.invoice_number}' from vendor '{invoice.vendor_name}' "
                     f"matches invoice #{candidate.id} ('{candidate.invoice_number}' from '{candidate.vendor_name}'). "
-                    "This may indicate a duplicate submission."
+                    + (
+                        f"Currency and total both match ({invoice_currency} {invoice.total_amount}); "
+                        "review this possible duplicate."
+                        if exact_match
+                        else "Currency and/or total differ or are missing; review the repeated number "
+                        "without treating it as a confirmed duplicate."
+                    )
                 ),
-                affected_fields=json.dumps(["invoice_number", "vendor_name"]),
-                evidence=json.dumps({
+                affected_fields=json.dumps(affected_fields),
+                evidence=_dump_json({
                     "this_invoice_number": invoice.invoice_number,
                     "matching_invoice_id": candidate.id,
                     "matching_invoice_number": candidate.invoice_number,
                     "vendor": invoice.vendor_name,
-                    "match_type": "vendor_and_number",
+                    "this_currency": invoice_currency or None,
+                    "matching_currency": candidate_currency or None,
+                    "this_amount": invoice.total_amount,
+                    "matching_amount": candidate.total_amount,
+                    "currency_match": currency_match,
+                    "amount_match": amount_match,
+                    "mismatched_fields": mismatched_fields,
+                    "confidence": 0.97 if exact_match else 0.55,
+                    "match_type": (
+                        "vendor_number_currency_amount"
+                        if exact_match
+                        else "vendor_number_conflict"
+                    ),
                 }),
             ))
 
@@ -378,6 +416,37 @@ def check_arithmetic(
                     }),
                 ))
 
+        if (item.amount is not None and item.tax_rate is not None and item.tax_amount is not None):
+            expected_tax = _rounded(
+                _decimal(item.amount) * _decimal(item.tax_rate) / Decimal("100")
+            )
+            actual_tax = _decimal(item.tax_amount)
+            tax_difference = abs(expected_tax - actual_tax)
+            if tax_difference > tolerance_amount:
+                findings.append(Finding(
+                    invoice_id=invoice.id,
+                    finding_type="line_item_tax_mismatch",
+                    severity="medium",
+                    title=f"Line Item Tax Differs from Stated Rate: {item.description or 'Item'}",
+                    description=(
+                        f"The stated line-item tax rate ({item.tax_rate}%) applied to amount "
+                        f"({item.amount}) gives {expected_tax:.2f}, but the recorded line tax is "
+                        f"{actual_tax:.2f}. Difference: {tax_difference:.2f}."
+                    ),
+                    suggested_action="Check the line-item taxable amount, stated rate, and tax against the source invoice.",
+                    affected_fields=json.dumps(["line_items"]),
+                    evidence=_dump_json({
+                        "line_item_id": item.id,
+                        "description": item.description,
+                        "amount": item.amount,
+                        "tax_rate": item.tax_rate,
+                        "expected_tax": expected_tax,
+                        "actual_tax": actual_tax,
+                        "difference": _rounded(tax_difference),
+                        "tolerance": tolerance_amount,
+                    }),
+                ))
+
     # Check line items sum vs subtotal
     if line_items and invoice.subtotal is not None:
         items_with_amount = [i for i in line_items if i.amount is not None]
@@ -404,6 +473,32 @@ def check_arithmetic(
                         "difference": _rounded(diff),
                     }),
                 ))
+
+    if invoice.tax_amount is not None and line_items and all(
+        item.tax_amount is not None for item in line_items
+    ):
+        line_tax_total = sum((_decimal(item.tax_amount) for item in line_items), Decimal("0"))
+        invoice_tax = _decimal(invoice.tax_amount)
+        tax_difference = abs(line_tax_total - invoice_tax)
+        if tax_difference > tolerance_amount:
+            findings.append(Finding(
+                invoice_id=invoice.id,
+                finding_type="line_item_tax_total_mismatch",
+                severity="medium",
+                title="Line Item Taxes Differ from Invoice Tax",
+                description=(
+                    f"Line-item tax amounts total {line_tax_total:.2f}, while the invoice tax "
+                    f"is {invoice_tax:.2f}. Difference: {tax_difference:.2f}."
+                ),
+                suggested_action="Compare the line-item taxes and invoice tax total with the source invoice.",
+                affected_fields=json.dumps(["line_items", "tax_amount"]),
+                evidence=_dump_json({
+                    "line_items_tax_total": _rounded(line_tax_total),
+                    "invoice_tax_amount": invoice_tax,
+                    "difference": _rounded(tax_difference),
+                    "tolerance": tolerance_amount,
+                }),
+            ))
 
     return findings
 
@@ -441,6 +536,69 @@ def check_tax_calculation(invoice: Invoice, tolerance: float = DEFAULT_ROUNDING_
             "actual_tax": tax_amount,
             "difference": _rounded(difference),
             "tolerance": tolerance_amount,
+        }),
+    )]
+
+
+def check_tax_components(
+    invoice: Invoice, tolerance: float = DEFAULT_ROUNDING_TOLERANCE
+) -> list[Finding]:
+    """Reconcile explicitly extracted GST components with the recorded tax total."""
+    if invoice.igst_amount is not None:
+        component_total = _decimal(invoice.igst_amount)
+        component_fields = ["igst_amount"]
+    elif invoice.cgst_amount is not None and invoice.sgst_amount is not None:
+        component_total = _decimal(invoice.cgst_amount) + _decimal(invoice.sgst_amount)
+        component_fields = ["cgst_amount", "sgst_amount"]
+    else:
+        return []
+
+    if invoice.tax_amount is None:
+        return [Finding(
+            invoice_id=invoice.id,
+            finding_type="tax_component_total_missing",
+            severity="medium",
+            title="Tax Component Total Needs Review",
+            description=(
+                f"The extracted tax components total {component_total:.2f}, but no overall "
+                "tax amount was recorded for comparison."
+            ),
+            suggested_action="Compare the component amounts with the source invoice and enter its total tax.",
+            affected_fields=json.dumps([*component_fields, "tax_amount"]),
+            evidence=_dump_json({
+                "component_total": _rounded(component_total),
+                "tax_amount": None,
+                "components": {
+                    field: getattr(invoice, field) for field in component_fields
+                },
+            }),
+        )]
+
+    tax_amount = _decimal(invoice.tax_amount)
+    difference = abs(component_total - tax_amount)
+    tolerance_amount = _decimal(tolerance)
+    if difference <= tolerance_amount:
+        return []
+
+    return [Finding(
+        invoice_id=invoice.id,
+        finding_type="tax_component_mismatch",
+        severity="medium",
+        title="Tax Components Differ from Recorded Tax",
+        description=(
+            f"The extracted tax components total {component_total:.2f}, while the recorded "
+            f"tax is {tax_amount:.2f}. Difference: {difference:.2f}; review against the source invoice."
+        ),
+        suggested_action="Check the extracted tax components and recorded tax total against the source invoice.",
+        affected_fields=json.dumps([*component_fields, "tax_amount"]),
+        evidence=_dump_json({
+            "component_total": _rounded(component_total),
+            "tax_amount": tax_amount,
+            "difference": _rounded(difference),
+            "tolerance": tolerance_amount,
+            "components": {
+                field: getattr(invoice, field) for field in component_fields
+            },
         }),
     )]
 

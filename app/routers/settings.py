@@ -32,15 +32,16 @@ def _serialize_settings(
             "failed_upload": preferences.notify_failed_upload if preferences else True,
             "review_reminders": preferences.notify_review_reminders if preferences else False,
         },
+        "retention_days": preferences.retention_days if preferences else 365,
         "profile": {
             "display_name": user_preferences.display_name if user_preferences else "",
             "email": principal.email,
         },
         "appearance": user_preferences.appearance if user_preferences else "light",
         "authentication": {
-            "status": "local password account",
-            "session_information": "Local sessions expire after 12 hours; this page does not display the active session expiry.",
-            "password_management": "Password changes and recovery are not available in this local build.",
+            "status": "workspace bearer account",
+            "session_information": "Sessions expire automatically after 12 hours.",
+            "password_management": "Password changes via authenticated session or email reset are supported; sessions expire after 12 hours.",
         },
     }
 
@@ -93,6 +94,9 @@ def update_settings(
     workspace.name = values.pop("workspace_name")
     user_preferences.display_name = values.pop("profile_display_name")
     user_preferences.appearance = values.pop("appearance")
+    retention_days = values.pop("retention_days", None)
+    if retention_days is not None:
+        workspace_preferences.retention_days = retention_days
     values.pop("notify_audit_completion")
     values.pop("notify_duplicate_detection")
     values.pop("notify_failed_upload")

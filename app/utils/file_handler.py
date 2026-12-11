@@ -100,10 +100,13 @@ def compute_file_hash(file_bytes: bytes) -> str:
     return hashlib.sha256(file_bytes).hexdigest()
 
 
-def generate_safe_filename(original_name: str) -> str:
-    """Generate a safe stored filename: uuid4 + original extension."""
+def generate_safe_filename(original_name: str, workspace_id: int | None = None) -> str:
+    """Generate a safe stored filename, optionally scoped inside a workspace prefix."""
     ext = os.path.splitext(original_name)[1].lower()
-    return f"{uuid.uuid4().hex}{ext}"
+    base_name = f"{uuid.uuid4().hex}{ext}"
+    if workspace_id is not None:
+        return f"ws_{workspace_id}/{base_name}"
+    return base_name
 
 
 def delete_stored_file(stored_filename: str, upload_dir: str) -> bool:
@@ -113,15 +116,16 @@ def delete_stored_file(stored_filename: str, upload_dir: str) -> bool:
     Returns True if deleted, False if file did not exist.
     Raises HTTPException on path traversal attempts.
     """
-    # Resolve paths to prevent traversal
     upload_path = Path(upload_dir).resolve()
     file_path = (upload_path / stored_filename).resolve()
 
-    # Validate the file is within the upload directory
-    if file_path == upload_path or file_path.parent != upload_path:
-        raise HTTPException(
-            status_code=400, detail="Invalid file path detected."
-        )
+    # Validate the file stays strictly inside upload_dir
+    try:
+        file_path.relative_to(upload_path)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Invalid file path detected.")
+    if file_path == upload_path:
+        raise HTTPException(status_code=400, detail="Invalid file path detected.")
 
     if file_path.exists():
         file_path.unlink()
@@ -138,8 +142,11 @@ def get_safe_file_path(stored_filename: str, upload_dir: str) -> Optional[Path]:
     upload_path = Path(upload_dir).resolve()
     file_path = (upload_path / stored_filename).resolve()
 
-    # Validate the file is within the upload directory
-    if file_path == upload_path or file_path.parent != upload_path:
+    try:
+        file_path.relative_to(upload_path)
+    except ValueError:
+        return None
+    if file_path == upload_path:
         return None
 
     if not file_path.exists():

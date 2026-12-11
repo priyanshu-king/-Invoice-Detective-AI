@@ -1,98 +1,121 @@
 # Invoice Detective AI
 
-Invoice Detective AI is a local-development application for extracting invoice fields, highlighting duplicate or inconsistent entries, and keeping a review workflow in SQLite.
+**Intelligent Multi-Tenant Invoice Audit & Financial Governance SaaS Platform**
 
-## Requirements
+[![CI](https://github.com/priyanshu-king/-Invoice-Detective-AI/actions/workflows/ci.yml/badge.svg)](https://github.com/priyanshu-king/-Invoice-Detective-AI/actions/workflows/ci.yml)
+![Python 3.11](https://img.shields.io/badge/Python-3.11-3776AB?logo=python&logoColor=white)
+![FastAPI](https://img.shields.io/badge/FastAPI-0.104-009688?logo=fastapi&logoColor=white)
+![React 19](https://img.shields.io/badge/React-19-61DAFB?logo=react&logoColor=111827)
+![TypeScript](https://img.shields.io/badge/TypeScript-5.6-3178C6?logo=typescript&logoColor=white)
+![PostgreSQL & SQLite](https://img.shields.io/badge/Database-PostgreSQL%20%7C%20SQLite-336791?logo=postgresql&logoColor=white)
 
-- Windows with Python 3.10+ and Node.js/npm
-- Optional: Tesseract OCR for image-based invoices and scanned PDFs.
+Invoice Detective AI helps finance teams, founders, and accounts payable reviewers catch billing errors before money leaves the ledger. It combines PDF/OCR data extraction, exact `Decimal` tax and arithmetic checks, SHA-256 & fuzzy duplicate detection, purchase order matching, vendor spend intelligence, INR subscription billing (Razorpay Test Mode), transactional email alerts, and strict per-workspace tenant isolation.
 
-## Install
+---
 
-Run these commands from the project root (`D:\Invoice Detective AI`) in PowerShell:
+## Architecture
 
+```mermaid
+flowchart LR
+    U[Browser / Finance Team] --> FE[React 19 + Vite Frontend<br/>Vercel Hobby]
+    FE -->|HTTPS JSON + Bearer Token| API[FastAPI Backend<br/>Docker / Render Free]
+    API --> AUTH[scrypt Auth + RBAC + Rate Limiter]
+    API --> AUDIT[PyMuPDF + Tesseract OCR<br/>Decimal Tax & PO Engine]
+    API --> DB[(PostgreSQL / SQLite<br/>Alembic 0005_saas_platform)]
+    API --> FILES[Workspace File Vault<br/>ws_id Scoped Storage]
+    API --> BILL[Razorpay INR Billing<br/>Test Mode + HMAC Webhooks]
+    API --> MAIL[SMTP / Resend Email Service<br/>No Attachments Policy]
+```
+
+---
+
+## Key Capabilities
+
+| Area | Implemented Capabilities |
+|---|---|
+| **Invoice Extraction & Review** | Upload PDF, PNG, JPG, or JPEG invoices (`<= 20 MB` validated MIME + magic bytes); PyMuPDF text parsing & local Tesseract OCR; split-screen review workspace with inline field & line-item corrections, retry extraction, and human `Approve` / `Reject` audit decisions. |
+| **Deterministic Audit & Duplicate Checks** | Fixed-point `Decimal` verification across subtotals, discounts, CGST/SGST/IGST components, and grand totals; immediate SHA-256 binary duplicate rejection (`HTTP 409`); fuzzy cross-checking on vendor, invoice number, and total. |
+| **Purchase Orders & Vendor Intelligence** | Purchase Order CRUD with line-item matching (quantity, unit price, currency, total discrepancies); per-vendor spend analytics, risk breakdowns, and monthly trends. |
+| **Reports & Exports** | Six filterable report views, formula-sanitized CSV exports (invoices, findings, summaries), and print-ready PDF summaries. |
+| **Multi-Tenant SaaS & Security** | Isolated workspaces scoped by `workspace_id`, salted `scrypt` passwords, SHA-256 hashed 12h bearer sessions, email verification & password recovery, RBAC (`owner`, `admin`, `reviewer`, `viewer`), rate limiting, audit logging, and permanent workspace deletion. |
+| **INR Billing & Owner Console** | 4 INR plans (`Free`, `Starter`, `Finance Team`, `Business`) with monthly/yearly billing, server-side Razorpay Test Mode order creation, HMAC payment & webhook verification, monthly invoice quotas, and an owner-only `#admin` console for customers, payments, enquiries, logs, and DB backups. |
+| **Secure Email Notifications** | Gmail SMTP (`STARTTLS` / `SSL`) and Resend HTTPS delivery with plain-text + HTML notifications for Contact, Demo Request, Pricing Enquiry, Support, and Registrations—complete with CRLF header sanitization, sensitive card/token scrubbing, honeypot/timing spam defense, and zero file attachments. |
+| **Public Website & UX** | Dark & light global themes, responsive Starvy-inspired landing page, `About`, `Contact / Demo / Support / Pricing` enquiry flows, `Terms of Service`, `Privacy Policy`, and `Refund & Cancellation Policy`. |
+
+---
+
+## Repository Layout
+
+```text
+├── app/                     # FastAPI application, routers, SQLAlchemy models, Alembic integration, services
+│   ├── routers/             # auth, invoices, purchase_orders, reports, vendors, settings, support, billing, admin
+│   ├── services/            # extraction, detection, intelligence, billing, email, audit, rate_limit
+│   └── utils/               # workspace-scoped file handling & MIME checks
+├── frontend/                # React 19 + TypeScript + Vite SPA
+│   └── src/
+│       ├── components/      # landing, auth, layout, modules (overview, review, POs, billing, admin, etc.)
+│       └── __tests__/       # Vitest regression suite
+├── migrations/              # Additive Alembic database revisions (up to 0005_saas_platform)
+├── scripts/                 # Operational helpers (verify_gmail_smtp.py)
+├── tests/                   # 66 backend unit & integration tests (pytest)
+├── Dockerfile               # Production non-root container (FastAPI + Tesseract OCR + psycopg2)
+├── render.yaml              # Render Free Docker deployment blueprint
+├── vercel.json              # Vercel SPA configuration
+├── DEPLOYMENT.md            # Free deployment guide (Vercel + Render Free + Neon Free PostgreSQL)
+└── SECURITY.md              # Security controls & vulnerability reporting
+```
+
+---
+
+## Local Quick Start
+
+### Prerequisites
+- Python **3.10+** and Node.js **18+**
+- Optional: [Tesseract OCR](https://github.com/UB-Mannheim/tesseract/wiki) for scanned PDFs and image invoices
+
+### 1. Backend Setup (PowerShell)
 ```powershell
 python -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
-Set-Location .\frontend
-npm ci
-Set-Location ..
-```
-
-The root `requirements.txt` pins backend and test dependencies. `frontend\package-lock.json` locks the Vite/React dependencies.
-
-Optionally copy `.env.example` to `.env` to override local settings. Keep actual secrets in `.env`, which is ignored by Git. Demo-data seeding is disabled by default; set `SEED_DEMO_DATA=true` only when intentionally populating a disposable database with labeled examples.
-
-## Start the application
-
-Use two PowerShell terminals. Start the backend from the project root:
-
-```powershell
-Set-Location 'D:\Invoice Detective AI'
+Copy-Item .env.example .env
 .\.venv\Scripts\python.exe -m uvicorn app.main:app --host 127.0.0.1 --port 8000 --reload
 ```
+- API Docs: `http://127.0.0.1:8000/docs`
+- Health Check: `http://127.0.0.1:8000/health`
 
-Start Vite from the frontend folder:
-
+### 2. Frontend Setup (PowerShell)
 ```powershell
-Set-Location 'D:\Invoice Detective AI\frontend'
+Set-Location .\frontend
+npm ci
+Copy-Item .env.example .env.local
 npm run dev
 ```
+- Web App: `http://localhost:5174/`
 
-Vite uses port 5174 and refuses to silently select another port. The frontend calls `http://127.0.0.1:8000/api` by default. Override this with `VITE_API_BASE_URL` in the frontend environment if needed. Local Vite origins on ports 5173 and 5174 are allowed by the backend CORS configuration.
+---
 
-- Website: <http://localhost:5174/>
-- API health: <http://127.0.0.1:8000/health>
-- API documentation: <http://127.0.0.1:8000/docs>
-- Invoice API prefix: `/api` (for example, `/api/invoices`)
-
-## Local data
-
-- SQLite database: `invoice_detective.db` in the project root
-- Uploaded files: `uploads\`
-- Reports: `reports\`
-
-Relative paths are resolved from the directory where the backend is started. The application initializes missing database tables and applies additive SQLite column upgrades without dropping existing tables or records. On first account creation, previously unassigned invoices are associated with that account's workspace; records are preserved. Existing SQLite monetary columns are not rebuilt; calculations use decimal arithmetic after values are loaded, and the API keeps returning JSON numbers for compatibility.
-
-The local UI starts at a sign-in screen. Use **Create a workspace** to create a local account, or sign in with an existing account. Registration and login require both a loopback-configured backend `HOST` and a loopback client connection. Each account receives a separate workspace.
-
-## Invoice processing notes
-
-- Uploads accept PDF, JPG/JPEG, and PNG, with extension, MIME, size, and signature checks.
-- The upload form reads the configured size limit from the privacy endpoint (`MAX_FILE_SIZE_MB`, default 20 MB) and performs early extension/MIME checks; the backend remains authoritative.
-- Text-based PDFs are read with PyMuPDF and fields are extracted using deterministic patterns; review and correct extracted values before relying on them.
-- OCR for image uploads and scanned PDFs requires the Python wrapper (included in `requirements.txt`) and a local Tesseract executable.
-- On Windows, install Tesseract using the [UB Mannheim Windows installer](https://github.com/UB-Mannheim/tesseract/wiki), then open a new PowerShell and verify it with `tesseract --version`. If it is not on `PATH`, set `TESSERACT_PATH` in `.env` to the full executable path (commonly `C:\Program Files\Tesseract-OCR\tesseract.exe`) and restart the backend.
-- The backend uses only local OCR. When Tesseract is unavailable, the invoice remains saved with a failed extraction status and a clear error; no remote OCR service is contacted.
-- Deterministic parsing captures common invoice fields, line items, discounts, and vendor address when labeled. Review extracted values before relying on them.
-- Duplicate and arithmetic checks are deterministic review indicators, not fraud determinations. Exact duplicate uploads are rejected; potential matching records and check findings require human review.
-- Extracted fields and line items can be corrected in the invoice review panel. Findings can be marked for review, and invoice records/files can be deleted from the local application.
-
-## Dashboard and module availability
-
-- Dashboard invoice totals and duplicate-flagged values are grouped by currency; monthly activity, vendor spend, review counts, and recent invoices come from the authenticated workspace database.
-- CSV export is available for saved invoice records and findings. PDF reports are not implemented.
-- Purchase orders support workspace-scoped CRUD and invoice comparison. Vendor intelligence is derived from saved workspace invoices; settings and privacy exports use saved local preferences and data. Contact details and payment tracking are not inferred from invoices.
-- Filtered CSV reports are available. PDF reports, teams/invitations, external vendor verification, and live payment processing are not implemented.
-
-## Privacy and security limits
-
-- The API binds to loopback by default and stores the SQLite database, uploaded files, and reports on the local machine. The privacy panel reports the configured local storage paths.
-- Passwords are hashed with scrypt; the database stores only SHA-256 hashes of random bearer tokens. Sessions expire after 12 hours and are revoked when the user signs out. The browser keeps the token in tab-scoped `sessionStorage`.
-- Because page scripts can access `sessionStorage`, production deployment also requires a reviewed XSS/CSP strategy and safer session transport.
-- Invoice, finding, duplicate, PO, dashboard, source-file, privacy, and CSV operations require a valid session and are scoped to the user's workspace.
-- Invoice data is not sent to a third-party service by the application. Do not expose the development API or Vite server to a public or shared network.
-- This is a local-development security foundation, not production-ready authentication. Email verification, password reset, rate limiting, MFA, workspace invitations, complete role-based permissions, production cookie/session controls, and an external security review are not implemented. Do not use it as a public SaaS service.
-- Subscription and payment processing are not implemented. Do not add live payment credentials or treat client-side payment results as verified.
-- Back up the database and uploaded files together before moving or cleaning local data. Deleting an invoice in the application removes its associated stored file and records.
-
-## Tests and build
+## Running Tests & Verification
 
 ```powershell
-Set-Location 'D:\Invoice Detective AI'
+# Backend test suite (66 tests — SQLite + mocked SMTP/Razorpay isolation)
 .\.venv\Scripts\python.exe -m pytest -q
+
+# Frontend tests & production build
 Set-Location .\frontend
+npm test
 npm run build
 ```
 
-There is no standalone frontend unit-test runner configured; the frontend is type-checked and production-built with the build command above. Backend integration tests use synthetic invoices and temporary SQLite databases.
+---
+
+## Environment & Free Production Deployment
+
+All credentials remain strictly in environment variables (never in source code or frontend bundles). Copy [.env.example](.env.example) and [frontend/.env.example](frontend/.env.example) for reference.
+
+See **[DEPLOYMENT.md](DEPLOYMENT.md)** for full instructions to deploy free on **Vercel Hobby + Render Free (Docker) + Neon Free PostgreSQL** (`₹0` hosting, including Resend HTTPS setup notes for Render's blocked outbound SMTP ports).
+
+---
+
+## Security & Architecture Notes
+
+See **[SECURITY.md](SECURITY.md)** for details on tenant isolation, authentication tokens, Razorpay test-mode verification, and email confidentiality guardrails (uploaded invoices and passwords are never emailed).

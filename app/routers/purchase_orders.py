@@ -11,7 +11,7 @@ from sqlalchemy.orm import Session, selectinload
 from app.database import get_db
 from app.models import Invoice, PurchaseOrder, PurchaseOrderLineItem
 from app.schemas import POLineItem, PurchaseOrderInput, PurchaseOrderWrite
-from app.security import AuthenticatedPrincipal, get_current_principal
+from app.security import AuthenticatedPrincipal, get_current_principal, require_workspace_role
 from app.services.po_comparison import compare_po_to_invoice
 
 
@@ -107,7 +107,7 @@ def list_purchase_orders(
 @router.post("", status_code=status.HTTP_201_CREATED)
 def create_purchase_order(
     payload: PurchaseOrderWrite,
-    principal: AuthenticatedPrincipal = Depends(get_current_principal),
+    principal: AuthenticatedPrincipal = Depends(require_workspace_role(["owner", "admin", "reviewer"])),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     order = PurchaseOrder(
@@ -149,7 +149,7 @@ def get_purchase_order(
 def update_purchase_order(
     purchase_order_id: int,
     payload: PurchaseOrderWrite,
-    principal: AuthenticatedPrincipal = Depends(get_current_principal),
+    principal: AuthenticatedPrincipal = Depends(require_workspace_role(["owner", "admin", "reviewer"])),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     order = _get_purchase_order(db, principal.workspace_id, purchase_order_id)
@@ -176,7 +176,7 @@ def update_purchase_order(
 @router.delete("/{purchase_order_id}", status_code=status.HTTP_204_NO_CONTENT)
 def delete_purchase_order(
     purchase_order_id: int,
-    principal: AuthenticatedPrincipal = Depends(get_current_principal),
+    principal: AuthenticatedPrincipal = Depends(require_workspace_role(["owner", "admin", "reviewer"])),
     db: Session = Depends(get_db),
 ) -> Response:
     order = _get_purchase_order(db, principal.workspace_id, purchase_order_id)

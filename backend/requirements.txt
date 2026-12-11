@@ -1,0 +1,98 @@
+# Invoice Detective AI — Production Dependencies
+# Core Framework
+fastapi==0.104.1
+uvicorn[standard]==0.24.0
+python-multipart==0.0.6
+
+# Database
+sqlalchemy==2.0.23
+alembic==1.13.1  # Database migrations
+psycopg2-binary==2.9.9  # PostgreSQL support (optional)
+
+# Data Validation & Settings
+pydantic==2.5.2
+pydantic-settings==2.1.0
+
+# File Processing & OCR
+PyMuPDF==1.23.7
+Pillow==10.1.0
+pytesseract==0.3.13
+openpyxl==3.1.2  # Excel support for reports
+python-magic==0.4.27  # File type detection
+
+# Security & Authentication
+python-jose[cryptography]==3.3.0  # JWT support (future)
+passlib[bcrypt]==1.7.4  # Additional password hashing
+cryptography==42.0.5
+
+# Background Processing
+celery==5.3.4  # Task queue (optional)
+redis==5.0.1  # Celery broker (optional)
+
+# HTTP Client
+httpx==0.25.2
+aiohttp==3.9.3
+
+# File Handling
+aiofiles==23.2.1
+watchfiles==0.21.0  # File watching
+
+# Environment & Configuration
+python-dotenv==1.0.0
+python-decouple==3.8  # Alternative configuration
+
+# Logging & Monitoring
+structlog==24.1.0  # Structured logging
+loguru==0.7.2  # Alternative logging
+sentry-sdk==1.40.0  # Error tracking (optional)
+
+# Testing
+pytest==7.4.3
+pytest-asyncio==0.21.1
+pytest-cov==4.1.0
+pytest-mock==3.12.0
+httpx==0.25.2  # Test client
+factory-boy==3.3.0  # Test data factories
+
+# Development Tools
+black==24.1.1  # Code formatting
+isort==5.13.2  # Import sorting
+flake8==7.0.0  # Linting
+mypy==1.8.0  # Type checking
+pre-commit==3.6.0  # Git hooks
+
+# Documentation
+mkdocs==1.5.3  # Documentation
+mkdocs-material==9.5.3
+mkdocstrings[python]==0.24.0
+
+# Utilities
+python-dateutil==2.8.2
+pytz==2024.1
+tzlocal==5.2
+
+# Production Dependencies (Optional)
+gunicorn==21.2.0  # Production server
+uvloop==0.19.0  # Fast event loop
+httptools==0.6.1  # HTTP parsing
+
+# Health Checks & Monitoring
+healthchecks==2.6.0  # Health check endpoints
+prometheus-client==0.20.0  # Metrics (optional)
+
+# Caching (Optional)
+redis==5.0.1  # Redis client
+aioredis==2.0.1  # Async Redis
+
+# Email (Optional)
+email-validator==2.1.0  # Email validation
+
+# PDF Generation (Optional)
+reportlab==4.0.9  # PDF reports
+weasyprint==61.0  # HTML to PDF
+
+# API Documentation Enhancements
+fastapi-utils==0.2.1  # Additional FastAPI utilities
+
+# Database Connection Pooling
+sqlalchemy-pool==0.3.0  # Advanced connection pooling

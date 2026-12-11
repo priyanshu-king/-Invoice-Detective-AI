@@ -1,4 +1,4 @@
-"""Authentication helpers and workspace-scoped request dependencies."""
+"""Authentication helpers, RBAC, and workspace-scoped request dependencies."""
 
 from dataclasses import dataclass
 from datetime import datetime
@@ -6,6 +6,7 @@ import hashlib
 import hmac
 import ipaddress
 import secrets
+from typing import Iterable
 
 from fastapi import Depends, HTTPException, Request
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
@@ -30,6 +31,8 @@ class AuthenticatedPrincipal:
     workspace_name: str
     role: str
     session_id: int
+    email_verified: bool = False
+    is_platform_admin: bool = False
 
 
 def hash_session_token(token: str) -> str:
@@ -77,6 +80,8 @@ def verify_password(password: str, encoded_hash: str) -> bool:
 
 
 def require_loopback_auth_request(request: Request) -> None:
+    if settings.ALLOW_PUBLIC_AUTH or settings.APP_ENV.strip().lower() == "production":
+        return
     if request.client is None:
         raise HTTPException(status_code=403, detail="Authentication is limited to this machine.")
     try:
@@ -134,6 +139,9 @@ def get_current_principal(
         raise HTTPException(status_code=403, detail="No workspace is assigned to this account.")
 
     workspace_membership, workspace = membership
+    is_admin = bool(user.is_platform_admin) or (
+        user.email.lower() in settings.platform_admin_emails_list
+    )
     return AuthenticatedPrincipal(
         user_id=user.id,
         email=user.email,
@@ -141,6 +149,8 @@ def get_current_principal(
         workspace_name=workspace.name,
         role=workspace_membership.role,
         session_id=session.id,
+        email_verified=bool(user.email_verified),
+        is_platform_admin=is_admin,
     )
 
 
@@ -148,3 +158,30 @@ def get_current_workspace_id(
     principal: AuthenticatedPrincipal = Depends(get_current_principal),
 ) -> int:
     return principal.workspace_id
+
+
+def require_platform_admin(
+    principal: AuthenticatedPrincipal = Depends(get_current_principal),
+) -> AuthenticatedPrincipal:
+    if not principal.is_platform_admin:
+        raise HTTPException(
+            status_code=403,
+            detail="Administrator privileges are required to access this resource.",
+        )
+    return principal
+
+
+def require_workspace_role(allowed_roles: Iterable[str]):
+    allowed = {role.lower() for role in allowed_roles}
+
+    def _dependency(
+        principal: AuthenticatedPrincipal = Depends(get_current_principal),
+    ) -> AuthenticatedPrincipal:
+        if principal.role.lower() not in allowed:
+            raise HTTPException(
+                status_code=403,
+                detail="Your workspace role does not permit this action.",
+            )
+        return principal
+
+    return _dependency

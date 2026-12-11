@@ -13,7 +13,7 @@ from app.database import Base
 
 
 class User(Base):
-    """Local account used to authenticate access to a workspace."""
+    """Customer account used to authenticate access to a workspace."""
 
     __tablename__ = "users"
 
@@ -21,6 +21,9 @@ class User(Base):
     email = Column(String(254), unique=True, nullable=False, index=True)
     password_hash = Column(String(255), nullable=False)
     is_active = Column(Boolean, default=True, nullable=False)
+    email_verified = Column(Boolean, default=False, nullable=False)
+    email_verified_at = Column(DateTime, nullable=True)
+    is_platform_admin = Column(Boolean, default=False, nullable=False)
     created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
 
 
@@ -70,6 +73,7 @@ class WorkspacePreferences(Base):
     notify_duplicate_detection = Column(Boolean, default=True, nullable=False)
     notify_failed_upload = Column(Boolean, default=True, nullable=False)
     notify_review_reminders = Column(Boolean, default=False, nullable=False)
+    retention_days = Column(Integer, default=365, nullable=False)
 
 
 class UserPreferences(Base):
@@ -118,6 +122,9 @@ class Invoice(Base):
     vendor_address = Column(Text, nullable=True)
     subtotal = Column(Numeric(20, 4), nullable=True)
     tax_amount = Column(Numeric(20, 4), nullable=True)
+    cgst_amount = Column(Numeric(20, 4), nullable=True)
+    sgst_amount = Column(Numeric(20, 4), nullable=True)
+    igst_amount = Column(Numeric(20, 4), nullable=True)
     tax_rate = Column(Numeric(7, 4), nullable=True)
     discount_amount = Column(Numeric(20, 4), nullable=True)
     total_amount = Column(Numeric(20, 4), nullable=True)
@@ -129,6 +136,8 @@ class Invoice(Base):
     extraction_method = Column(String(50), nullable=True)
     processing_status = Column(String(20), default="completed", nullable=False)
     processing_error = Column(Text, nullable=True)
+    processing_attempts = Column(Integer, default=1, nullable=False)
+    last_processing_attempt_at = Column(DateTime, nullable=True)
 
     # Review workflow
     review_status = Column(String(20), default="needs_review", nullable=False)
@@ -187,6 +196,8 @@ class LineItem(Base):
     quantity = Column(Numeric(20, 6), nullable=True)
     unit_price = Column(Numeric(20, 4), nullable=True)
     amount = Column(Numeric(20, 4), nullable=True)
+    tax_rate = Column(Numeric(7, 4), nullable=True)
+    tax_amount = Column(Numeric(20, 4), nullable=True)
     item_order = Column(Integer, default=0, nullable=False)
 
     # Relationship
@@ -301,3 +312,187 @@ class DuplicateDetection(Base):
     confidence = Column(Float, nullable=False)
     evidence = Column(Text, nullable=False)
     created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+
+
+class EmailVerificationToken(Base):
+    """Hashed single-use email verification token."""
+
+    __tablename__ = "email_verification_tokens"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    token_hash = Column(String(64), unique=True, nullable=False, index=True)
+    expires_at = Column(DateTime, nullable=False, index=True)
+    used_at = Column(DateTime, nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+
+
+class PasswordResetToken(Base):
+    """Hashed single-use password reset token."""
+
+    __tablename__ = "password_reset_tokens"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    token_hash = Column(String(64), unique=True, nullable=False, index=True)
+    expires_at = Column(DateTime, nullable=False, index=True)
+    used_at = Column(DateTime, nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+
+
+class EmailLog(Base):
+    """Delivery audit log for transactional and business notification emails."""
+
+    __tablename__ = "email_logs"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    user_id = Column(Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True)
+    workspace_id = Column(Integer, ForeignKey("workspaces.id", ondelete="SET NULL"), nullable=True, index=True)
+    recipient_email = Column(String(254), nullable=False, index=True)
+    template_name = Column(String(80), nullable=False)
+    subject = Column(String(255), nullable=False)
+    provider = Column(String(32), nullable=False)
+    status = Column(String(24), nullable=False, index=True)
+    provider_message_id = Column(String(120), nullable=True)
+    error_message = Column(Text, nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+
+
+class ContactEnquiry(Base):
+    """Persisted public contact and workspace support requests."""
+
+    __tablename__ = "contact_enquiries"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    workspace_id = Column(Integer, ForeignKey("workspaces.id", ondelete="SET NULL"), nullable=True, index=True)
+    user_id = Column(Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True)
+    name = Column(String(120), nullable=False)
+    email = Column(String(254), nullable=False, index=True)
+    company = Column(String(160), nullable=True)
+    category = Column(String(40), default="general", nullable=False)
+    subject = Column(String(200), nullable=False)
+    message = Column(Text, nullable=False)
+    status = Column(String(24), default="open", nullable=False, index=True)
+    admin_note = Column(Text, nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False)
+
+
+class AuditLog(Base):
+    """Security, billing, and workspace governance audit log."""
+
+    __tablename__ = "audit_logs"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    workspace_id = Column(Integer, ForeignKey("workspaces.id", ondelete="SET NULL"), nullable=True, index=True)
+    user_id = Column(Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True)
+    actor_email = Column(String(254), nullable=True)
+    action = Column(String(80), nullable=False, index=True)
+    resource_type = Column(String(60), nullable=False)
+    resource_id = Column(String(64), nullable=True)
+    ip_address = Column(String(64), nullable=True)
+    details = Column(Text, nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False, index=True)
+
+
+class WorkspaceSubscription(Base):
+    """Authoritative INR SaaS subscription state per workspace."""
+
+    __tablename__ = "workspace_subscriptions"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    workspace_id = Column(
+        Integer, ForeignKey("workspaces.id", ondelete="CASCADE"), nullable=False, unique=True, index=True
+    )
+    plan_code = Column(String(32), default="free", nullable=False)
+    billing_cycle = Column(String(16), default="monthly", nullable=False)
+    status = Column(String(32), default="active", nullable=False, index=True)
+    currency = Column(String(3), default="INR", nullable=False)
+    amount_paise = Column(Integer, default=0, nullable=False)
+    gateway = Column(String(32), default="razorpay", nullable=False)
+    gateway_mode = Column(String(16), default="test", nullable=False)
+    razorpay_subscription_id = Column(String(80), nullable=True, index=True)
+    razorpay_customer_id = Column(String(80), nullable=True)
+    current_period_start = Column(DateTime, nullable=True)
+    current_period_end = Column(DateTime, nullable=True)
+    cancelled_at = Column(DateTime, nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False)
+
+
+class PaymentOrder(Base):
+    """Server-created INR Razorpay order tied to a workspace and plan."""
+
+    __tablename__ = "payment_orders"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    workspace_id = Column(Integer, ForeignKey("workspaces.id", ondelete="CASCADE"), nullable=False, index=True)
+    user_id = Column(Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    plan_code = Column(String(32), nullable=False)
+    billing_cycle = Column(String(16), nullable=False)
+    amount_paise = Column(Integer, nullable=False)
+    currency = Column(String(3), default="INR", nullable=False)
+    gateway_mode = Column(String(16), default="test", nullable=False)
+    razorpay_order_id = Column(String(80), unique=True, nullable=False, index=True)
+    receipt = Column(String(64), nullable=False)
+    status = Column(String(24), default="created", nullable=False, index=True)
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False)
+
+
+class PaymentTransaction(Base):
+    """Verified Razorpay payment attempt (captured, failed, or refunded)."""
+
+    __tablename__ = "payment_transactions"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    workspace_id = Column(Integer, ForeignKey("workspaces.id", ondelete="CASCADE"), nullable=False, index=True)
+    order_id = Column(Integer, ForeignKey("payment_orders.id", ondelete="SET NULL"), nullable=True)
+    razorpay_order_id = Column(String(80), nullable=True, index=True)
+    razorpay_payment_id = Column(String(80), unique=True, nullable=False, index=True)
+    plan_code = Column(String(32), nullable=False)
+    billing_cycle = Column(String(16), nullable=False)
+    amount_paise = Column(Integer, nullable=False)
+    currency = Column(String(3), default="INR", nullable=False)
+    status = Column(String(24), nullable=False, index=True)
+    gateway_mode = Column(String(16), default="test", nullable=False)
+    signature_verified = Column(Boolean, default=False, nullable=False)
+    failure_reason = Column(Text, nullable=True)
+    invoice_reference = Column(String(64), nullable=True)
+    paid_at = Column(DateTime, nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+
+
+class RefundRecord(Base):
+    """Tracked Razorpay refund records in INR paise."""
+
+    __tablename__ = "refund_records"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    workspace_id = Column(Integer, ForeignKey("workspaces.id", ondelete="CASCADE"), nullable=False, index=True)
+    payment_transaction_id = Column(
+        Integer, ForeignKey("payment_transactions.id", ondelete="SET NULL"), nullable=True
+    )
+    razorpay_refund_id = Column(String(80), unique=True, nullable=False, index=True)
+    razorpay_payment_id = Column(String(80), nullable=True, index=True)
+    amount_paise = Column(Integer, nullable=False)
+    currency = Column(String(3), default="INR", nullable=False)
+    status = Column(String(24), default="processed", nullable=False)
+    reason = Column(Text, nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+
+
+class BillingWebhookEvent(Base):
+    """Idempotency ledger for incoming payment gateway webhook events."""
+
+    __tablename__ = "billing_webhook_events"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    gateway = Column(String(32), default="razorpay", nullable=False)
+    event_id = Column(String(120), unique=True, nullable=False, index=True)
+    event_type = Column(String(80), nullable=False)
+    signature_valid = Column(Boolean, default=False, nullable=False)
+    payload_json = Column(Text, nullable=False)
+    processing_status = Column(String(24), default="processed", nullable=False)
+    error_message = Column(Text, nullable=True)
+    processed_at = Column(DateTime, default=datetime.utcnow, nullable=False)

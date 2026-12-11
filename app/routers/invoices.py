@@ -14,12 +14,20 @@ from sqlalchemy.orm import Session, selectinload
 from app.config import settings
 from app.database import engine, get_db
 from app.models import DuplicateDetection, Finding, Invoice, InvoiceActivity, LineItem
-from app.schemas import InvoiceUpdate
+from app.schemas import InvoiceReviewDecision, InvoiceUpdate
+from app.services.audit import record_audit_log
+from app.services.billing import enforce_workspace_invoice_quota
 from app.services.detection import run_all_checks
 from app.services.extraction import extract_text_from_image, extract_text_from_pdf, parse_invoice_text
+from app.services.intelligence import analyze_invoice_risk, finding_risk_metadata
 from app.services.po_comparison import compare_po_to_invoice
 from app.schemas import DuplicateDetectionResponse, PurchaseOrderInput
-from app.security import get_current_principal, get_current_workspace_id
+from app.security import (
+    AuthenticatedPrincipal,
+    get_current_principal,
+    get_current_workspace_id,
+    require_workspace_role,
+)
 from app.utils.csv_export import generate_invoice_report_csv, sanitize_csv_cell
 from app.utils.file_handler import (
     compute_file_hash,
@@ -38,12 +46,14 @@ def _api_number(value: Any) -> Optional[float]:
 
 
 def _serialize_finding(finding: Finding) -> dict[str, Any]:
+    risk_metadata = finding_risk_metadata(finding)
     return {
         "id": finding.id,
         "invoice_id": finding.invoice_id,
         "related_invoice_id": finding.related_invoice_id,
         "finding_type": finding.finding_type,
         "severity": finding.severity,
+        **risk_metadata,
         "title": finding.title,
         "description": finding.description,
         "suggested_action": finding.suggested_action,
@@ -78,10 +88,13 @@ def _serialize_invoice(invoice: Invoice) -> dict[str, Any]:
         "quantity": _api_number(item.quantity),
         "unit_price": _api_number(item.unit_price),
         "amount": _api_number(item.amount),
+        "tax_rate": _api_number(item.tax_rate),
+        "tax_amount": _api_number(item.tax_amount),
         "item_order": item.item_order,
     } for item in (invoice.line_items or [])]
 
     findings = [_serialize_finding(item) for item in (invoice.findings or [])]
+    risk_analysis = analyze_invoice_risk(invoice, invoice.findings or [])
 
     return {
         "id": invoice.id,
@@ -92,6 +105,9 @@ def _serialize_invoice(invoice: Invoice) -> dict[str, Any]:
         "currency": invoice.currency,
         "subtotal": _api_number(invoice.subtotal),
         "tax_amount": _api_number(invoice.tax_amount),
+        "cgst_amount": _api_number(invoice.cgst_amount),
+        "sgst_amount": _api_number(invoice.sgst_amount),
+        "igst_amount": _api_number(invoice.igst_amount),
         "tax_rate": _api_number(invoice.tax_rate),
         "total_amount": _api_number(invoice.total_amount),
         "discount_amount": _api_number(invoice.discount_amount),
@@ -102,6 +118,11 @@ def _serialize_invoice(invoice: Invoice) -> dict[str, Any]:
         "extraction_method": invoice.extraction_method,
         "processing_status": invoice.processing_status,
         "processing_error": invoice.processing_error,
+        "processing_attempts": invoice.processing_attempts,
+        "last_processing_attempt_at": (
+            invoice.last_processing_attempt_at.isoformat()
+            if invoice.last_processing_attempt_at else None
+        ),
         "review_status": invoice.review_status,
         "is_confirmed": invoice.is_confirmed,
         "is_demo": invoice.is_demo,
@@ -116,6 +137,7 @@ def _serialize_invoice(invoice: Invoice) -> dict[str, Any]:
         "updated_at": invoice.updated_at.isoformat(),
         "line_items": line_items,
         "findings": findings,
+        "risk_analysis": risk_analysis,
     }
 
 
@@ -317,23 +339,25 @@ def dashboard(
     ).group_by(Invoice.currency).order_by(Invoice.currency).all()
 
     twelve_months_ago = datetime.utcnow() - timedelta(days=365)
-    month = func.strftime("%Y-%m", Invoice.created_at)
-    invoice_volume_by_month = db.query(
-        month.label("month"),
-        func.count(Invoice.id),
-    ).filter(
-        workspace_invoices,
-        Invoice.created_at >= twelve_months_ago,
-    ).group_by(month).order_by(month).all()
-    spend_by_month = db.query(
-        month.label("month"),
-        Invoice.currency,
-        func.sum(Invoice.total_amount),
-    ).filter(
-        workspace_invoices,
-        Invoice.created_at >= twelve_months_ago,
-        Invoice.total_amount.isnot(None),
-    ).group_by(month, Invoice.currency).order_by(month, Invoice.currency).all()
+    recent_period_rows = (
+        db.query(Invoice.created_at, Invoice.currency, Invoice.total_amount)
+        .filter(workspace_invoices, Invoice.created_at >= twelve_months_ago)
+        .all()
+    )
+    volume_map: dict[str, int] = {}
+    spend_map: dict[tuple[str, str], float] = {}
+    for created_at, currency, amount in recent_period_rows:
+        if created_at is None:
+            continue
+        month_key = created_at.strftime("%Y-%m")
+        volume_map[month_key] = volume_map.get(month_key, 0) + 1
+        if amount is not None:
+            cur_key = (month_key, currency or "INR")
+            spend_map[cur_key] = spend_map.get(cur_key, 0.0) + float(amount)
+    invoice_volume_by_month = sorted(volume_map.items())
+    spend_by_month = [
+        (month_key, cur, amt) for (month_key, cur), amt in sorted(spend_map.items())
+    ]
     vendor_spend = db.query(
         func.coalesce(Invoice.vendor_name, "Unknown vendor").label("vendor"),
         Invoice.currency,
@@ -564,6 +588,71 @@ def reanalyse_invoice(
     }
 
 
+@router.get("/invoices/{invoice_id}/risk-analysis")
+def invoice_risk_analysis(
+    invoice_id: int,
+    db: Session = Depends(get_db),
+    workspace_id: int = Depends(get_current_workspace_id),
+) -> dict:
+    invoice = db.query(Invoice).options(
+        selectinload(Invoice.findings)
+    ).filter(
+        Invoice.id == invoice_id,
+        Invoice.workspace_id == workspace_id,
+    ).first()
+    if not invoice:
+        raise HTTPException(status_code=404, detail="Invoice not found.")
+    return {
+        "invoice_id": invoice.id,
+        **analyze_invoice_risk(invoice, invoice.findings or []),
+    }
+
+
+@router.post("/invoices/{invoice_id}/review-decision")
+def record_invoice_review_decision(
+    invoice_id: int,
+    payload: InvoiceReviewDecision,
+    db: Session = Depends(get_db),
+    principal: AuthenticatedPrincipal = Depends(require_workspace_role(["owner", "admin", "reviewer"])),
+) -> dict:
+    workspace_id = principal.workspace_id
+    invoice = db.query(Invoice).filter(
+        Invoice.id == invoice_id,
+        Invoice.workspace_id == workspace_id,
+    ).first()
+    if not invoice:
+        raise HTTPException(status_code=404, detail="Invoice not found.")
+
+    decision = payload.decision
+    changed_fields = []
+    if invoice.review_status != decision:
+        invoice.review_status = decision
+        changed_fields.append("review_status")
+    confirmed = decision == "approved"
+    if invoice.is_confirmed != confirmed:
+        invoice.is_confirmed = confirmed
+        changed_fields.append("is_confirmed")
+
+    review_note = (payload.review_note or "").strip()
+    if review_note:
+        timestamp = datetime.utcnow().isoformat(timespec="minutes") + "Z"
+        note_entry = f"Review {decision} ({timestamp}): {review_note}"
+        invoice.notes = f"{invoice.notes}\n\n{note_entry}".strip() if invoice.notes else note_entry
+        changed_fields.append("notes")
+
+    if changed_fields:
+        _record_invoice_activity(
+            db,
+            invoice,
+            f"invoice_{decision}",
+            f"Invoice {decision}",
+            changed_fields,
+        )
+    db.commit()
+    db.refresh(invoice)
+    return _serialize_invoice(invoice)
+
+
 @router.post("/invoices/{invoice_id}/purchase-order/compare")
 def compare_purchase_order(
     invoice_id: int,
@@ -629,11 +718,13 @@ def review_finding(
 async def upload_invoice(
     file: UploadFile = File(...),
     db: Session = Depends(get_db),
-    workspace_id: int = Depends(get_current_workspace_id),
+    principal: AuthenticatedPrincipal = Depends(require_workspace_role(["owner", "admin", "reviewer"])),
 ) -> dict:
+    workspace_id = principal.workspace_id
     if not file.filename:
         raise HTTPException(status_code=400, detail="Filename is required.")
 
+    enforce_workspace_invoice_quota(db, workspace_id)
     ext, file_bytes = await validate_file(file, settings.max_file_size_bytes)
     file_hash = compute_file_hash(file_bytes)
 
@@ -656,9 +747,9 @@ async def upload_invoice(
         raise HTTPException(status_code=409, detail="This exact file is a duplicate of an invoice already in storage.")
 
     upload_dir = Path(settings.UPLOAD_DIR).resolve()
-    upload_dir.mkdir(parents=True, exist_ok=True)
-    stored_filename = generate_safe_filename(file.filename)
+    stored_filename = generate_safe_filename(file.filename, workspace_id=workspace_id)
     stored_path = upload_dir / stored_filename
+    stored_path.parent.mkdir(parents=True, exist_ok=True)
     stored_path.write_bytes(file_bytes)
 
     try:
@@ -687,6 +778,9 @@ async def upload_invoice(
             vendor_address=extracted.get("vendor_address"),
             subtotal=extracted.get("subtotal"),
             tax_amount=extracted.get("tax_amount"),
+            cgst_amount=extracted.get("cgst_amount"),
+            sgst_amount=extracted.get("sgst_amount"),
+            igst_amount=extracted.get("igst_amount"),
             tax_rate=extracted.get("tax_rate"),
             discount_amount=extracted.get("discount_amount"),
             total_amount=extracted.get("total_amount"),
@@ -696,6 +790,8 @@ async def upload_invoice(
             extraction_method=extraction_result.get("method"),
             processing_status="failed" if extraction_result.get("error") else "completed",
             processing_error=extraction_result.get("error"),
+            processing_attempts=1,
+            last_processing_attempt_at=datetime.utcnow(),
             review_status="needs_review",
             notes=extraction_result.get("error"),
         )
@@ -710,6 +806,8 @@ async def upload_invoice(
                 quantity=item.get("quantity"),
                 unit_price=item.get("unit_price"),
                 amount=item.get("amount"),
+                tax_rate=item.get("tax_rate"),
+                tax_amount=item.get("tax_amount"),
                 item_order=index,
             ))
 
@@ -724,12 +822,103 @@ async def upload_invoice(
         raise
 
 
-@router.delete("/invoices/{invoice_id}")
-def delete_invoice(
+@router.post("/invoices/{invoice_id}/retry-extraction")
+async def retry_invoice_extraction(
     invoice_id: int,
     db: Session = Depends(get_db),
     workspace_id: int = Depends(get_current_workspace_id),
 ) -> dict:
+    invoice = db.query(Invoice).filter(
+        Invoice.id == invoice_id,
+        Invoice.workspace_id == workspace_id,
+    ).first()
+    if not invoice:
+        raise HTTPException(status_code=404, detail="Invoice not found.")
+    if invoice.processing_status != "failed":
+        raise HTTPException(
+            status_code=409,
+            detail="Extraction can only be retried after a failed attempt.",
+        )
+
+    upload_dir = str(Path(settings.UPLOAD_DIR).resolve())
+    stored_path = get_safe_file_path(invoice.stored_filename, upload_dir)
+    if stored_path is None or not stored_path.is_file():
+        raise HTTPException(status_code=404, detail="Stored invoice file is unavailable.")
+
+    invoice.processing_status = "processing"
+    invoice.processing_error = None
+    invoice.processing_attempts += 1
+    invoice.last_processing_attempt_at = datetime.utcnow()
+    extension = invoice.file_type.lower()
+    if extension == ".pdf":
+        extraction_result = await run_in_threadpool(
+            extract_text_from_pdf, str(stored_path), settings.TESSERACT_PATH
+        )
+    elif extension in (".jpg", ".jpeg", ".png"):
+        extraction_result = await run_in_threadpool(
+            extract_text_from_image, str(stored_path), settings.TESSERACT_PATH
+        )
+    else:
+        raise HTTPException(status_code=415, detail="Stored invoice file type is unsupported.")
+
+    extracted = parse_invoice_text(extraction_result.get("text", "") or "")
+    invoice.raw_extracted_text = extraction_result.get("text") or invoice.raw_extracted_text
+    invoice.extraction_method = extraction_result.get("method")
+    invoice.extraction_confidence = extracted.get("confidence", "low")
+    invoice.processing_status = "failed" if extraction_result.get("error") else "completed"
+    invoice.processing_error = extraction_result.get("error")
+    if invoice.processing_error:
+        invoice.notes = invoice.processing_error
+
+    extracted_fields = (
+        "vendor_name", "invoice_number", "invoice_date", "due_date", "vendor_address",
+        "subtotal", "tax_amount", "cgst_amount", "sgst_amount", "igst_amount",
+        "tax_rate", "discount_amount", "total_amount", "gstin",
+    )
+    changed_fields = ["processing_status", "processing_attempts"]
+    for field in extracted_fields:
+        if getattr(invoice, field) is not None or extracted.get(field) is None:
+            continue
+        value = extracted[field]
+        if field in ("invoice_date", "due_date"):
+            value = date.fromisoformat(value)
+        setattr(invoice, field, value)
+        changed_fields.append(field)
+
+    if not db.query(LineItem).filter(LineItem.invoice_id == invoice.id).first():
+        line_items = extracted.get("line_items", [])
+        db.add_all(
+            LineItem(
+                invoice_id=invoice.id,
+                description=item.get("description"),
+                quantity=item.get("quantity"),
+                unit_price=item.get("unit_price"),
+                amount=item.get("amount"),
+                tax_rate=item.get("tax_rate"),
+                tax_amount=item.get("tax_amount"),
+                item_order=index,
+            )
+            for index, item in enumerate(line_items)
+        )
+        if line_items:
+            changed_fields.append("line_items")
+
+    _record_invoice_activity(
+        db, invoice, "extraction_retried", "Invoice extraction retried", changed_fields
+    )
+    run_all_checks(invoice, db)
+    db.commit()
+    db.refresh(invoice)
+    return _serialize_invoice(invoice)
+
+
+@router.delete("/invoices/{invoice_id}")
+def delete_invoice(
+    invoice_id: int,
+    db: Session = Depends(get_db),
+    principal: AuthenticatedPrincipal = Depends(require_workspace_role(["owner", "admin", "reviewer"])),
+) -> dict:
+    workspace_id = principal.workspace_id
     invoice = db.query(Invoice).filter(
         Invoice.id == invoice_id,
         Invoice.workspace_id == workspace_id,
@@ -750,6 +939,16 @@ def delete_invoice(
         ),
     ).delete(synchronize_session=False)
     file_deleted = delete_stored_file(invoice.stored_filename, str(Path(settings.UPLOAD_DIR).resolve()))
+    record_audit_log(
+        db,
+        action="invoice_deleted",
+        resource_type="invoice",
+        resource_id=invoice_id,
+        workspace_id=workspace_id,
+        user_id=principal.user_id,
+        actor_email=principal.email,
+        details={"filename": invoice.original_filename},
+    )
     db.delete(invoice)
     db.commit()
 

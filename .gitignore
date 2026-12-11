@@ -8,6 +8,8 @@ __pycache__/
 .env
 .env.*
 !.env.example
+database_backups/
+app_backup/
 uploads/
 reports/
 coverage/
