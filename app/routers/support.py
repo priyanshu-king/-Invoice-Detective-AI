@@ -10,14 +10,25 @@ from sqlalchemy.orm import Session
 from app.config import settings
 from app.database import get_db
 from app.models import (
+    AuditLog,
     AuthSession,
     ContactEnquiry,
     DuplicateDetection,
+    EmailLog,
     Finding,
     Invoice,
+    InvoiceActivity,
+    LineItem,
+    PaymentOrder,
+    PaymentTransaction,
+    PurchaseOrder,
+    PurchaseOrderComparison,
+    RefundRecord,
     User,
     Workspace,
     WorkspaceMembership,
+    WorkspacePreferences,
+    WorkspaceSubscription,
 )
 from app.schemas import (
     ContactEnquiryCreate,
@@ -348,26 +359,39 @@ def delete_workspace(
             detail="Confirmation name does not match the workspace name.",
         )
 
+    workspace_id = workspace.id
+    workspace_name = workspace.name
     upload_dir = str(Path(settings.UPLOAD_DIR).resolve())
-    invoices = db.query(Invoice).filter(Invoice.workspace_id == workspace.id).all()
+    invoices = db.query(Invoice).filter(Invoice.workspace_id == workspace_id).all()
     invoice_ids = [inv.id for inv in invoices]
     if invoice_ids:
-        db.query(Finding).filter(
-            Finding.related_invoice_id.in_(invoice_ids)
-        ).delete(synchronize_session=False)
         db.query(DuplicateDetection).filter(
             (DuplicateDetection.matched_invoice_id.in_(invoice_ids))
             | (DuplicateDetection.source_invoice_id.in_(invoice_ids))
         ).delete(synchronize_session=False)
-    for inv in invoices:
-        delete_stored_file(inv.stored_filename, upload_dir)
-        db.delete(inv)
+        db.query(Finding).filter(
+            (Finding.related_invoice_id.in_(invoice_ids))
+            | (Finding.invoice_id.in_(invoice_ids))
+        ).delete(synchronize_session=False)
+        db.query(InvoiceActivity).filter(
+            InvoiceActivity.invoice_id.in_(invoice_ids)
+        ).delete(synchronize_session=False)
+        db.query(LineItem).filter(
+            LineItem.invoice_id.in_(invoice_ids)
+        ).delete(synchronize_session=False)
+        db.query(PurchaseOrderComparison).filter(
+            PurchaseOrderComparison.invoice_id.in_(invoice_ids)
+        ).delete(synchronize_session=False)
+        for inv in invoices:
+            delete_stored_file(inv.stored_filename, upload_dir)
+        db.query(Invoice).filter(Invoice.id.in_(invoice_ids)).delete(synchronize_session=False)
+        db.flush()
 
     now = datetime.utcnow()
     member_user_ids = [
         row[0]
         for row in db.query(WorkspaceMembership.user_id)
-        .filter(WorkspaceMembership.workspace_id == workspace.id)
+        .filter(WorkspaceMembership.workspace_id == workspace_id)
         .all()
     ]
     if member_user_ids:
@@ -376,16 +400,57 @@ def delete_workspace(
             AuthSession.revoked_at.is_(None),
         ).update({AuthSession.revoked_at: now}, synchronize_session=False)
 
+    # Detach retained audit/email/enquiry records before deleting workspace (PostgreSQL FK-safe)
+    db.query(AuditLog).filter(AuditLog.workspace_id == workspace_id).update(
+        {AuditLog.workspace_id: None}, synchronize_session=False
+    )
+    db.query(EmailLog).filter(EmailLog.workspace_id == workspace_id).update(
+        {EmailLog.workspace_id: None}, synchronize_session=False
+    )
+    db.query(ContactEnquiry).filter(ContactEnquiry.workspace_id == workspace_id).update(
+        {ContactEnquiry.workspace_id: None}, synchronize_session=False
+    )
+
+    # Explicitly delete workspace-owned rows in dependency order before deleting workspace
+    for po in db.query(PurchaseOrder).filter(PurchaseOrder.workspace_id == workspace_id).all():
+        db.delete(po)
+    db.query(RefundRecord).filter(RefundRecord.workspace_id == workspace_id).delete(
+        synchronize_session=False
+    )
+    db.query(PaymentTransaction).filter(PaymentTransaction.workspace_id == workspace_id).delete(
+        synchronize_session=False
+    )
+    db.query(PaymentOrder).filter(PaymentOrder.workspace_id == workspace_id).delete(
+        synchronize_session=False
+    )
+    db.query(WorkspaceSubscription).filter(
+        WorkspaceSubscription.workspace_id == workspace_id
+    ).delete(synchronize_session=False)
+    db.query(WorkspacePreferences).filter(
+        WorkspacePreferences.workspace_id == workspace_id
+    ).delete(synchronize_session=False)
+    db.query(WorkspaceMembership).filter(
+        WorkspaceMembership.workspace_id == workspace_id
+    ).delete(synchronize_session=False)
+    db.flush()
+
+    db.delete(workspace)
+    db.flush()
+
     record_audit_log(
         db,
         action="workspace_deleted",
         resource_type="workspace",
-        resource_id=workspace.id,
+        resource_id=workspace_id,
+        workspace_id=None,
         user_id=principal.user_id,
         actor_email=principal.email,
         ip_address=client_ip_from_request(request),
-        details={"workspace_name": workspace.name, "deleted_invoices": len(invoices)},
+        details={
+            "deleted_workspace_id": workspace_id,
+            "workspace_name": workspace_name,
+            "deleted_invoices": len(invoices),
+        },
     )
-    db.delete(workspace)
     db.commit()
-    return {"deleted": True, "workspace_name": workspace.name}
+    return {"deleted": True, "workspace_name": workspace_name}

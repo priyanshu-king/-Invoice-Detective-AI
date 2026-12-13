@@ -766,3 +766,90 @@ def test_production_public_auth_register_verify_login_and_dashboard(tmp_path, mo
         Base.metadata.drop_all(bind=test_engine)
         test_engine.dispose()
         reset_rate_limits()
+
+
+def test_delete_workspace_cascades_cleanly_under_foreign_keys(tmp_path, monkeypatch):
+    from sqlalchemy import event
+
+    reset_rate_limits()
+    test_engine = create_engine(
+        "sqlite://",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
+
+    @event.listens_for(test_engine, "connect")
+    def _enable_fk(dbapi_connection, _connection_record):
+        cursor = dbapi_connection.cursor()
+        cursor.execute("PRAGMA foreign_keys=ON")
+        cursor.close()
+
+    Base.metadata.create_all(bind=test_engine)
+    SessionMaker = sessionmaker(bind=test_engine)
+
+    monkeypatch.setattr(settings, "APP_ENV", "production")
+    monkeypatch.setattr(settings, "EMAIL_PROVIDER", "console")
+    monkeypatch.setattr(settings, "ADMIN_EMAIL", "")
+    monkeypatch.setattr(settings, "BUSINESS_NOTIFY_EMAIL", "")
+    monkeypatch.setattr(settings, "UPLOAD_DIR", str(tmp_path / "uploads"))
+
+    def override_get_db():
+        db = SessionMaker()
+        try:
+            yield db
+        finally:
+            db.close()
+
+    app.dependency_overrides[get_db] = override_get_db
+    client = TestClient(app)
+    try:
+        reg = client.post(
+            "/api/auth/register",
+            json={
+                "email": "fk-delete-owner@example.test",
+                "password": "StrongPassword2026!",
+                "workspace_name": "FK Cascade Workspace",
+            },
+        )
+        assert reg.status_code == 201
+        headers = {"Authorization": f"Bearer {reg.json()['access_token']}"}
+
+        pdf1 = _make_sample_pdf_bytes("Vendor: Acme\nInvoice Number: INV-DEL-1\nSubtotal: 100\nTax: 18\nTotal: 130")
+        pdf2 = _make_sample_pdf_bytes("Vendor: Acme\nInvoice Number: INV-DEL-1\nNote: Copy\nSubtotal: 100\nTax: 18\nTotal: 118")
+        assert client.post("/api/invoices/upload", headers=headers, files={"file": ("d1.pdf", pdf1, "application/pdf")}).status_code == 200
+        assert client.post("/api/invoices/upload", headers=headers, files={"file": ("d1.pdf", pdf1, "application/pdf")}).status_code == 409
+        assert client.post("/api/invoices/upload", headers=headers, files={"file": ("d2.pdf", pdf2, "application/pdf")}).status_code == 200
+
+        assert client.post(
+            "/api/purchase-orders",
+            headers=headers,
+            json={
+                "po_number": "PO-DEL-1",
+                "vendor_name": "Acme",
+                "currency": "INR",
+                "order_date": "2026-12-01",
+                "tax_rate": 18,
+                "line_items": [{"description": "Service", "quantity": 1, "unit_price": 100}],
+            },
+        ).status_code == 201
+
+        del_res = client.request(
+            "DELETE",
+            "/api/workspace",
+            headers=headers,
+            json={"confirm_workspace_name": "FK Cascade Workspace"},
+        )
+        assert del_res.status_code == 200
+        assert del_res.json()["deleted"] is True
+        assert client.get("/api/auth/me", headers=headers).status_code == 401
+
+        with SessionMaker() as db:
+            deleted_log = db.query(AuditLog).filter(AuditLog.action == "workspace_deleted").first()
+            assert deleted_log is not None
+            assert deleted_log.workspace_id is None
+    finally:
+        client.close()
+        app.dependency_overrides.pop(get_db, None)
+        Base.metadata.drop_all(bind=test_engine)
+        test_engine.dispose()
+        reset_rate_limits()
