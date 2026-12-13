@@ -361,7 +361,6 @@ def delete_workspace(
 
     workspace_id = workspace.id
     workspace_name = workspace.name
-    storage = get_storage_adapter()
     invoices = db.query(Invoice).filter(Invoice.workspace_id == workspace_id).all()
     invoice_ids = [inv.id for inv in invoices]
     if invoice_ids:
@@ -383,6 +382,7 @@ def delete_workspace(
             PurchaseOrderComparison.invoice_id.in_(invoice_ids)
         ).delete(synchronize_session=False)
         try:
+            storage = get_storage_adapter()
             for inv in invoices:
                 storage.delete(inv.stored_filename, expected_workspace_id=workspace_id)
         except StorageError as exc:

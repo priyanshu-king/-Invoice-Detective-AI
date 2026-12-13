@@ -168,6 +168,19 @@ def test_storage_key_validation_and_sigv4_signing():
     assert "X-Amz-Expires=60" in signed
     assert "X-Amz-Signature=" in signed
 
+    # Bucket-suffixed R2_ENDPOINT (copied from Cloudflare bucket S3 API field) is normalized cleanly
+    suffixed_adapter = S3CompatibleStorageAdapter(
+        bucket="priv-bucket",
+        endpoint_url="https://acct.r2.cloudflarestorage.com/priv-bucket/",
+        region="auto",
+        access_key_id="AKIA_TEST",
+        secret_access_key="SECRET_TEST",
+        key_prefix="invoices",
+    )
+    suffixed_signed = suffixed_adapter.generate_presigned_get_url("ws_7/doc.pdf", expected_workspace_id=7)
+    assert suffixed_signed.startswith("https://acct.r2.cloudflarestorage.com/priv-bucket/invoices/ws_7/doc.pdf?")
+    assert "/priv-bucket/priv-bucket/" not in suffixed_signed
+
 
 def test_r2_upload_preview_retry_missing_object_and_delete(r2_env):
     client, SessionMaker, tmp_path, bucket_objects, recorded_requests, _ = r2_env

@@ -237,16 +237,19 @@ class S3CompatibleStorageAdapter:
             or not self.secret_access_key
         ):
             raise StorageConfigurationError(
-                "Object storage is incomplete; set STORAGE_BUCKET, STORAGE_ENDPOINT_URL, "
-                "STORAGE_ACCESS_KEY_ID, and STORAGE_SECRET_ACCESS_KEY."
+                "Object storage is incomplete; set R2_BUCKET_NAME, R2_ENDPOINT (or CLOUDFLARE_ACCOUNT_ID), "
+                "R2_ACCESS_KEY_ID, and R2_SECRET_ACCESS_KEY (or equivalent STORAGE_* variables)."
             )
 
         parsed = urlsplit(self.endpoint_url)
         if parsed.scheme not in {"http", "https"} or not parsed.netloc:
-            raise StorageConfigurationError("STORAGE_ENDPOINT_URL must be a valid http/https URL.")
+            raise StorageConfigurationError("R2_ENDPOINT / STORAGE_ENDPOINT_URL must be a valid http/https URL.")
         self.scheme = parsed.scheme
         self.host = parsed.netloc
-        self.base_path = parsed.path.rstrip("/")
+        base_path = parsed.path.rstrip("/")
+        if base_path.strip("/") == self.bucket:
+            base_path = ""
+        self.base_path = base_path
 
     def full_object_key(
         self, stored_filename: str, *, expected_workspace_id: int | None = None
