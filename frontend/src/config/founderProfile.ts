@@ -24,9 +24,7 @@ export type FounderProfileConfig = {
   contact: FounderContactLinks
 }
 
-function readEnvString(key: string): string {
-  const env = (import.meta as { env?: Record<string, unknown> }).env
-  const raw = env?.[key]
+function normalizeEnv(raw: unknown): string {
   return typeof raw === 'string' ? raw.trim() : ''
 }
 
@@ -116,10 +114,10 @@ export const FOUNDER_PROFILE: FounderProfileConfig = {
   mission:
     'Make invoice auditing smarter, more efficient, and more transparent—combining local document extraction, deterministic verification, and clear human sign-off in one focused platform.',
   contact: {
-    email: sanitizeEmail(readEnvString('VITE_CONTACT_EMAIL')),
-    github: sanitizeExternalUrl(readEnvString('VITE_SOCIAL_GITHUB')),
-    linkedin: sanitizeExternalUrl(readEnvString('VITE_SOCIAL_LINKEDIN')),
-    x: sanitizeExternalUrl(readEnvString('VITE_SOCIAL_X')),
-    website: sanitizeExternalUrl(readEnvString('VITE_SOCIAL_WEBSITE')),
+    email: sanitizeEmail(normalizeEnv(import.meta.env.VITE_CONTACT_EMAIL)),
+    github: sanitizeExternalUrl(normalizeEnv(import.meta.env.VITE_SOCIAL_GITHUB)),
+    linkedin: sanitizeExternalUrl(normalizeEnv(import.meta.env.VITE_SOCIAL_LINKEDIN)),
+    x: sanitizeExternalUrl(normalizeEnv(import.meta.env.VITE_SOCIAL_X)),
+    website: sanitizeExternalUrl(normalizeEnv(import.meta.env.VITE_SOCIAL_WEBSITE)),
   },
 }

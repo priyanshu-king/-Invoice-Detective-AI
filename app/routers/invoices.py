@@ -535,8 +535,9 @@ def update_invoice(
     invoice_id: int,
     payload: InvoiceUpdate,
     db: Session = Depends(get_db),
-    workspace_id: int = Depends(get_current_workspace_id),
+    principal: AuthenticatedPrincipal = Depends(require_workspace_role(["owner", "admin", "reviewer"])),
 ) -> dict:
+    workspace_id = principal.workspace_id
     invoice = db.query(Invoice).filter(
         Invoice.id == invoice_id,
         Invoice.workspace_id == workspace_id,
@@ -571,8 +572,9 @@ def update_invoice(
 def reanalyse_invoice(
     invoice_id: int,
     db: Session = Depends(get_db),
-    workspace_id: int = Depends(get_current_workspace_id),
+    principal: AuthenticatedPrincipal = Depends(require_workspace_role(["owner", "admin", "reviewer"])),
 ) -> dict:
+    workspace_id = principal.workspace_id
     invoice = db.query(Invoice).filter(
         Invoice.id == invoice_id,
         Invoice.workspace_id == workspace_id,
@@ -659,8 +661,9 @@ def compare_purchase_order(
     invoice_id: int,
     payload: PurchaseOrderInput,
     db: Session = Depends(get_db),
-    workspace_id: int = Depends(get_current_workspace_id),
+    principal: AuthenticatedPrincipal = Depends(require_workspace_role(["owner", "admin", "reviewer"])),
 ) -> dict:
+    workspace_id = principal.workspace_id
     invoice = db.query(Invoice).filter(
         Invoice.id == invoice_id,
         Invoice.workspace_id == workspace_id,
@@ -688,8 +691,9 @@ def review_finding(
     finding_id: int,
     payload: dict,
     db: Session = Depends(get_db),
-    workspace_id: int = Depends(get_current_workspace_id),
+    principal: AuthenticatedPrincipal = Depends(require_workspace_role(["owner", "admin", "reviewer"])),
 ) -> dict:
+    workspace_id = principal.workspace_id
     finding = db.query(Finding).filter(
         Finding.id == finding_id,
         Finding.invoice_id == invoice_id,
@@ -827,8 +831,9 @@ async def upload_invoice(
 async def retry_invoice_extraction(
     invoice_id: int,
     db: Session = Depends(get_db),
-    workspace_id: int = Depends(get_current_workspace_id),
+    principal: AuthenticatedPrincipal = Depends(require_workspace_role(["owner", "admin", "reviewer"])),
 ) -> dict:
+    workspace_id = principal.workspace_id
     invoice = db.query(Invoice).filter(
         Invoice.id == invoice_id,
         Invoice.workspace_id == workspace_id,
@@ -1049,8 +1054,31 @@ def privacy_details(
             "size_bytes": 0,
         }
         retention_summary = f"Managed {dialect_name} database with configurable workspace retention policy."
-    uploads = _storage_directory_info(Path(settings.UPLOAD_DIR))
-    reports = _storage_directory_info(Path(settings.REPORT_DIR))
+    is_production = settings.APP_ENV.strip().lower() == "production"
+    if is_production:
+        uploads = _storage_directory_info(Path(settings.UPLOAD_DIR) / f"ws_{workspace_id}")
+        uploads["path"] = f"workspace-scoped storage (ws_{workspace_id})"
+        reports_info = _storage_directory_info(Path(settings.REPORT_DIR))
+        reports = {
+            "path": "managed reports storage",
+            "status": reports_info["status"],
+            "file_count": 0,
+            "size_bytes": 0,
+            "error": reports_info["error"],
+        }
+        storage_location = (
+            f"Database: {database_info['path']}; "
+            f"uploads: {uploads['path']}; "
+            f"reports: {reports['path']}"
+        )
+    else:
+        uploads = _storage_directory_info(Path(settings.UPLOAD_DIR))
+        reports = _storage_directory_info(Path(settings.REPORT_DIR))
+        storage_location = (
+            f"Database: {database_info['path']}; "
+            f"uploads: {uploads['path']}; "
+            f"reports: {reports['path']}"
+        )
     total_invoices = db.query(func.count(Invoice.id)).filter(
         Invoice.workspace_id == workspace_id
     ).scalar() or 0
@@ -1068,11 +1096,7 @@ def privacy_details(
         ],
         "file_types_accepted": [".pdf", ".jpg", ".jpeg", ".png"],
         "max_file_size_bytes": settings.max_file_size_bytes,
-        "storage_location": (
-            f"Database: {database_info['path']}; "
-            f"uploads: {uploads['path']}; "
-            f"reports: {reports['path']}"
-        ),
+        "storage_location": storage_location,
         "data_retention": retention_summary,
         "third_party_sharing": "Invoice contents are not sent to an external AI service by this application.",
         "external_ai_services": "None configured. PDF extraction is local; image OCR uses local Tesseract only when installed and configured.",

@@ -148,9 +148,13 @@ describe('Founder profile & contact sanitization', () => {
   it('keeps default contact fields blank instead of inventing placeholder links', () => {
     expect(FOUNDER_PROFILE.roleBadge).toContain('Computer Science & Engineering')
     expect(FOUNDER_PROFILE.whyBuilt.length).toBe(4)
-    expect(FOUNDER_PROFILE.contact.email).toBe('')
-    expect(FOUNDER_PROFILE.contact.github).toBe('')
-    expect(FOUNDER_PROFILE.contact.linkedin).toBe('')
+    expect(FOUNDER_PROFILE.contact).toEqual({
+      email: '',
+      github: '',
+      linkedin: '',
+      x: '',
+      website: '',
+    })
   })
 })
 

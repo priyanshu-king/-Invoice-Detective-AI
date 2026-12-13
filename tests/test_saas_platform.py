@@ -396,3 +396,172 @@ def test_0001_additive_non_sqlite_branch_skips_existing_workspace_index(tmp_path
             assert "ix_invoices_workspace_id" in index_names
     finally:
         test_engine.dispose()
+
+
+def _make_sample_pdf_bytes(text_body: str = "Invoice No: INV-SAAS-1\nTotal: INR 1180.00") -> bytes:
+    import fitz
+
+    doc = fitz.open()
+    page = doc.new_page()
+    page.insert_text((72, 72), text_body)
+    data = doc.tobytes()
+    doc.close()
+    return data
+
+
+def test_resend_uses_email_from_and_routes_support_reply_to(saas_env, monkeypatch):
+    import httpx
+    from app.services.email import send_transactional_email
+
+    _, SessionMaker = saas_env
+    captured_requests: list[dict] = []
+
+    class FakeResp:
+        def __init__(self, status_code: int, payload: dict, text: str = ""):
+            self.status_code = status_code
+            self._payload = payload
+            self.text = text
+
+        def json(self):
+            return self._payload
+
+    def fake_post(self, url, *, headers=None, json=None):
+        captured_requests.append({"url": url, "headers": headers, "json": json})
+        if len(captured_requests) == 1:
+            return FakeResp(200, {"id": "re_msg_123"})
+        return FakeResp(403, {}, f"Forbidden token {settings.RESEND_API_KEY}")
+
+    monkeypatch.setattr(settings, "EMAIL_PROVIDER", "resend")
+    monkeypatch.setattr(settings, "EMAIL_FROM", "noreply@invoiceaihub.com")
+    monkeypatch.setattr(settings, "SUPPORT_EMAIL", "invoiceai85@gmail.com")
+    monkeypatch.setattr(settings, "RESEND_API_KEY", "re_test_secret_12345")
+    monkeypatch.setattr(httpx.Client, "post", fake_post)
+
+    with SessionMaker() as db:
+        ok_log = send_transactional_email(
+            db,
+            recipient_email="customer@example.test",
+            template_name="support_confirmation",
+            subject="Support confirmation",
+            text_body="Ticket logged.",
+            sender_kind="support",
+        )
+        assert ok_log.status == "sent"
+        assert ok_log.provider_message_id == "re_msg_123"
+        assert captured_requests[0]["json"]["from"] == "noreply@invoiceaihub.com"
+        assert captured_requests[0]["json"]["reply_to"] == "invoiceai85@gmail.com"
+
+        err_log = send_transactional_email(
+            db,
+            recipient_email="customer@example.test",
+            template_name="support_confirmation_2",
+            subject="Support failure redaction",
+            text_body="Should fail safely.",
+            sender_kind="support",
+        )
+        assert err_log.status == "failed"
+        assert "re_test_secret_12345" not in (err_log.error_message or "")
+        assert "[REDACTED_SECRET]" in (err_log.error_message or "")
+
+
+def test_viewer_role_cannot_mutate_invoices_or_findings(saas_env):
+    client, SessionMaker = saas_env
+    reg = client.post(
+        "/api/auth/register",
+        json={
+            "email": "viewer-test-owner@example.test",
+            "password": "StrongPassword2026!",
+            "workspace_name": "RBAC Workspace",
+        },
+    )
+    assert reg.status_code == 201
+    headers = {"Authorization": f"Bearer {reg.json()['access_token']}"}
+
+    upload = client.post(
+        "/api/invoices/upload",
+        headers=headers,
+        files={"file": ("rbac.pdf", _make_sample_pdf_bytes("Vendor: Test Supply\nInvoice Number: INV-RBAC-1\nTotal: 500"), "application/pdf")},
+    )
+    assert upload.status_code == 200
+    inv = upload.json()
+    invoice_id = inv["id"]
+    finding_id = inv["findings"][0]["id"] if inv.get("findings") else None
+
+    with SessionMaker() as db:
+        membership = (
+            db.query(WorkspaceMembership)
+            .join(User, User.id == WorkspaceMembership.user_id)
+            .filter(User.email == "viewer-test-owner@example.test")
+            .first()
+        )
+        membership.role = "viewer"
+        db.commit()
+
+    assert client.post(
+        "/api/invoices/upload",
+        headers=headers,
+        files={"file": ("rbac2.pdf", _make_sample_pdf_bytes("Invoice Number: INV-RBAC-2"), "application/pdf")},
+    ).status_code == 403
+    assert client.patch(
+        f"/api/invoices/{invoice_id}",
+        headers=headers,
+        json={"vendor_name": "Viewer Tamper"},
+    ).status_code == 403
+    assert client.post(
+        f"/api/invoices/{invoice_id}/reanalyse",
+        headers=headers,
+    ).status_code == 403
+    if finding_id is not None:
+        assert client.post(
+            f"/api/invoices/{invoice_id}/findings/{finding_id}/review",
+            headers=headers,
+            json={"review_status": "resolved"},
+        ).status_code == 403
+
+
+def test_privacy_endpoint_isolates_uploads_in_production(saas_env, monkeypatch):
+    client, _ = saas_env
+    reg1 = client.post(
+        "/api/auth/register",
+        json={
+            "email": "tenant1@example.test",
+            "password": "StrongPassword2026!",
+            "workspace_name": "Tenant One",
+        },
+    )
+    reg2 = client.post(
+        "/api/auth/register",
+        json={
+            "email": "tenant2@example.test",
+            "password": "StrongPassword2026!",
+            "workspace_name": "Tenant Two",
+        },
+    )
+    h1 = {"Authorization": f"Bearer {reg1.json()['access_token']}"}
+    h2 = {"Authorization": f"Bearer {reg2.json()['access_token']}"}
+    ws1_id = reg1.json()["workspace"]["id"]
+
+    assert client.post(
+        "/api/invoices/upload",
+        headers=h1,
+        files={"file": ("t1.pdf", _make_sample_pdf_bytes("Tenant 1 Inv A"), "application/pdf")},
+    ).status_code == 200
+    assert client.post(
+        "/api/invoices/upload",
+        headers=h2,
+        files={"file": ("t2a.pdf", _make_sample_pdf_bytes("Tenant 2 Inv A"), "application/pdf")},
+    ).status_code == 200
+    assert client.post(
+        "/api/invoices/upload",
+        headers=h2,
+        files={"file": ("t2b.pdf", _make_sample_pdf_bytes("Tenant 2 Inv B"), "application/pdf")},
+    ).status_code == 200
+
+    monkeypatch.setattr(settings, "APP_ENV", "production")
+    privacy = client.get("/api/privacy", headers=h1)
+    assert privacy.status_code == 200
+    body = privacy.json()
+    assert body["uploads"]["file_count"] == 1
+    assert body["uploads"]["path"] == f"workspace-scoped storage (ws_{ws1_id})"
+    assert body["reports"]["path"] == "managed reports storage"
+    assert str(settings.UPLOAD_DIR) not in body["storage_location"]

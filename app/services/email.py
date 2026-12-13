@@ -98,6 +98,10 @@ def format_submission_timestamps(dt: datetime | None = None) -> str:
 
 
 def _sender_address(kind: str = "default") -> str:
+    provider = (settings.EMAIL_PROVIDER or "console").strip().lower()
+    if provider == "resend" and settings.EMAIL_FROM:
+        # Resend requires a domain-verified EMAIL_FROM envelope sender; keep support/billing in Reply-To.
+        return _sanitize_header(settings.EMAIL_FROM)
     if kind == "support" and settings.SUPPORT_EMAIL:
         return _sanitize_header(settings.SUPPORT_EMAIL)
     if kind == "billing" and settings.BILLING_EMAIL:
@@ -183,6 +187,11 @@ def send_transactional_email(
     clean_recipient = _sanitize_header(recipient_email)
     clean_subject = _sanitize_header(subject)[:255]
     clean_reply_to = _sanitize_header(reply_to)
+    if provider == "resend" and not clean_reply_to:
+        if sender_kind == "support" and settings.SUPPORT_EMAIL:
+            clean_reply_to = _sanitize_header(settings.SUPPORT_EMAIL)
+        elif sender_kind == "billing" and settings.BILLING_EMAIL:
+            clean_reply_to = _sanitize_header(settings.BILLING_EMAIL)
     status = "logged"
     message_id: str | None = None
     error_message: str | None = None
