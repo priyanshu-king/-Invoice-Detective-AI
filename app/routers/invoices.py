@@ -1054,7 +1054,7 @@ def privacy_details(
             "size_bytes": 0,
         }
         retention_summary = f"Managed {dialect_name} database with configurable workspace retention policy."
-    is_production = settings.APP_ENV.strip().lower() == "production"
+    is_production = settings.is_production
     if is_production:
         uploads = _storage_directory_info(Path(settings.UPLOAD_DIR) / f"ws_{workspace_id}")
         uploads["path"] = f"workspace-scoped storage (ws_{workspace_id})"

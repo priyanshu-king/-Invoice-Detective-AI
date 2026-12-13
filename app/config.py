@@ -4,6 +4,7 @@ Invoice Detective AI — Application Configuration.
 Loads settings from .env file using Pydantic Settings.
 """
 
+import os
 from typing import Optional
 from urllib.parse import urlsplit
 from pydantic import Field
@@ -89,6 +90,18 @@ class Settings(BaseSettings):
     # Server
     HOST: str = "127.0.0.1"
     PORT: int = 8000
+
+    @property
+    def is_production(self) -> bool:
+        """True when APP_ENV targets production (tolerating accidental quotes/case)."""
+        return self.APP_ENV.strip().strip('"').strip("'").lower() in {"production", "prod"}
+
+    @property
+    def public_auth_enabled(self) -> bool:
+        """Allow non-loopback auth in production, when explicitly enabled, or on Render."""
+        render_env = os.getenv("RENDER", "").strip().lower() == "true"
+        render_url = bool(os.getenv("RENDER_EXTERNAL_URL", "").strip())
+        return bool(self.ALLOW_PUBLIC_AUTH or self.is_production or render_env or render_url)
 
     @property
     def cors_origins_list(self) -> list[str]:

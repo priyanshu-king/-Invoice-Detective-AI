@@ -629,3 +629,140 @@ def test_signup_workspace_logout_and_relogin_lifecycle(saas_env):
         for email_row in db.query(EmailLog).all():
             assert password not in (email_row.subject or "")
             assert password not in (email_row.error_message or "")
+
+
+def test_loopback_auth_guard_modes(monkeypatch):
+    from types import SimpleNamespace
+    from fastapi import HTTPException
+    from app.security import require_loopback_auth_request
+
+    monkeypatch.delenv("RENDER", raising=False)
+    monkeypatch.delenv("RENDER_EXTERNAL_URL", raising=False)
+    monkeypatch.setattr(settings, "HOST", "127.0.0.1")
+    monkeypatch.setattr(settings, "APP_ENV", "development")
+    monkeypatch.setattr(settings, "ALLOW_PUBLIC_AUTH", False)
+
+    remote_request = SimpleNamespace(client=SimpleNamespace(host="203.0.113.15"))
+    with pytest.raises(HTTPException) as exc_info:
+        require_loopback_auth_request(remote_request)
+    assert exc_info.value.status_code == 403
+    assert exc_info.value.detail == "Authentication is limited to this machine."
+
+    # Quoted / mixed-case APP_ENV=production or prod allows remote clients
+    monkeypatch.setattr(settings, "APP_ENV", ' "Production" ')
+    require_loopback_auth_request(remote_request)
+
+    monkeypatch.setattr(settings, "APP_ENV", "prod")
+    require_loopback_auth_request(remote_request)
+
+    # Explicit ALLOW_PUBLIC_AUTH=True allows remote clients even in development
+    monkeypatch.setattr(settings, "APP_ENV", "development")
+    monkeypatch.setattr(settings, "ALLOW_PUBLIC_AUTH", True)
+    require_loopback_auth_request(remote_request)
+
+    # Render platform marker allows remote clients even if APP_ENV was omitted
+    monkeypatch.setattr(settings, "ALLOW_PUBLIC_AUTH", False)
+    monkeypatch.setenv("RENDER", "true")
+    require_loopback_auth_request(remote_request)
+
+
+def test_production_public_auth_register_verify_login_and_dashboard(tmp_path, monkeypatch):
+    from app.routers import auth as auth_router_module
+
+    reset_rate_limits()
+    test_engine = create_engine(
+        "sqlite://",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
+    Base.metadata.create_all(bind=test_engine)
+    SessionMaker = sessionmaker(bind=test_engine)
+
+    monkeypatch.setattr(settings, "APP_ENV", "production")
+    monkeypatch.setattr(settings, "ALLOW_PUBLIC_AUTH", False)
+    monkeypatch.setattr(settings, "EMAIL_PROVIDER", "console")
+    monkeypatch.setattr(settings, "ADMIN_EMAIL", "")
+    monkeypatch.setattr(settings, "BUSINESS_NOTIFY_EMAIL", "")
+    monkeypatch.setattr(settings, "UPLOAD_DIR", str(tmp_path / "uploads"))
+
+    captured_tokens: list[str] = []
+    real_send_welcome = auth_router_module.send_welcome_and_verification
+
+    def _recording_send_welcome(db, **kwargs):
+        captured_tokens.append(kwargs["verification_token"])
+        return real_send_welcome(db, **kwargs)
+
+    monkeypatch.setattr(auth_router_module, "send_welcome_and_verification", _recording_send_welcome)
+
+    def override_get_db():
+        db = SessionMaker()
+        try:
+            yield db
+        finally:
+            db.close()
+
+    # Deliberately do NOT override require_loopback_auth_request so production guard executes.
+    app.dependency_overrides[get_db] = override_get_db
+    client = TestClient(app)
+    try:
+        password = "ProdAuthTestPass2026!"
+        reg1 = client.post(
+            "/api/auth/register",
+            json={
+                "email": "prod-user1@example.test",
+                "password": password,
+                "workspace_name": "Prod WS One",
+            },
+        )
+        assert reg1.status_code == 201
+        assert reg1.json()["user"]["email_verified"] is False
+        assert len(captured_tokens) == 1
+
+        verify_res = client.post(
+            "/api/auth/verify-email",
+            json={"token": captured_tokens[0]},
+        )
+        assert verify_res.status_code == 200
+        assert verify_res.json()["verified"] is True
+
+        # Protected dashboard rejects unauthenticated requests
+        assert client.get("/api/dashboard").status_code == 401
+
+        login_res = client.post(
+            "/api/auth/login",
+            json={"email": "prod-user1@example.test", "password": password},
+        )
+        assert login_res.status_code == 200
+        assert login_res.json()["user"]["email_verified"] is True
+        h1 = {"Authorization": f"Bearer {login_res.json()['access_token']}"}
+
+        dash1 = client.get("/api/dashboard", headers=h1)
+        assert dash1.status_code == 200
+        assert dash1.json()["total_invoices"] == 0
+
+        up1 = client.post(
+            "/api/invoices/upload",
+            headers=h1,
+            files={"file": ("ws1.pdf", _make_sample_pdf_bytes("WS1 Inv"), "application/pdf")},
+        )
+        assert up1.status_code == 200
+        ws1_inv_id = up1.json()["id"]
+
+        reg2 = client.post(
+            "/api/auth/register",
+            json={
+                "email": "prod-user2@example.test",
+                "password": password,
+                "workspace_name": "Prod WS Two",
+            },
+        )
+        assert reg2.status_code == 201
+        h2 = {"Authorization": f"Bearer {reg2.json()['access_token']}"}
+        assert client.get("/api/dashboard", headers=h2).json()["total_invoices"] == 0
+        assert client.get(f"/api/invoices/{ws1_inv_id}", headers=h2).status_code == 404
+    finally:
+        client.close()
+        app.dependency_overrides.pop(get_db, None)
+        Base.metadata.drop_all(bind=test_engine)
+        test_engine.dispose()
+        reset_rate_limits()

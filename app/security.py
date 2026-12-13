@@ -80,7 +80,7 @@ def verify_password(password: str, encoded_hash: str) -> bool:
 
 
 def require_loopback_auth_request(request: Request) -> None:
-    if settings.ALLOW_PUBLIC_AUTH or settings.APP_ENV.strip().lower() == "production":
+    if settings.public_auth_enabled:
         return
     if request.client is None:
         raise HTTPException(status_code=403, detail="Authentication is limited to this machine.")
