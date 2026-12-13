@@ -25,6 +25,7 @@ from app.services.billing import (
     create_razorpay_order_remote,
     format_inr_from_paise,
     get_effective_gateway_mode,
+    get_effective_plan_code,
     get_or_create_subscription,
     list_public_plans,
     process_razorpay_webhook,
@@ -50,7 +51,7 @@ def get_workspace_subscription(
 ) -> dict:
     sub = get_or_create_subscription(db, principal.workspace_id)
     db.commit()
-    effective_plan_code = sub.plan_code if sub.status in {"active", "trialing"} else "free"
+    effective_plan_code = get_effective_plan_code(sub)
     plan_def = PLAN_CATALOG.get(effective_plan_code, PLAN_CATALOG["free"])
     used_this_month = count_monthly_invoices(db, principal.workspace_id)
 
@@ -73,6 +74,7 @@ def get_workspace_subscription(
         "subscription": {
             "id": sub.id,
             "plan_code": sub.plan_code,
+            "effective_plan_code": effective_plan_code,
             "plan_name": PLAN_CATALOG.get(sub.plan_code, PLAN_CATALOG["free"])["name"],
             "billing_cycle": sub.billing_cycle,
             "status": sub.status,

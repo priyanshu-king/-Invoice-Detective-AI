@@ -159,9 +159,25 @@ def count_monthly_invoices(db: Session, workspace_id: int) -> int:
     )
 
 
+def get_effective_plan_code(
+    sub: WorkspaceSubscription, now: datetime | None = None
+) -> str:
+    """Return effective plan code, revoking paid access when inactive or expired."""
+    if sub.status not in {"active", "trialing"}:
+        return "free"
+    check_time = now or datetime.utcnow()
+    if (
+        sub.plan_code != "free"
+        and sub.current_period_end is not None
+        and sub.current_period_end <= check_time
+    ):
+        return "free"
+    return sub.plan_code
+
+
 def enforce_workspace_invoice_quota(db: Session, workspace_id: int) -> None:
     sub = get_or_create_subscription(db, workspace_id)
-    effective_plan = sub.plan_code if sub.status in {"active", "trialing"} else "free"
+    effective_plan = get_effective_plan_code(sub)
     plan = PLAN_CATALOG.get(effective_plan, PLAN_CATALOG["free"])
     used = count_monthly_invoices(db, workspace_id)
     limit = int(plan["monthly_invoice_limit"])
