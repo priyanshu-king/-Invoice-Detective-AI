@@ -1,12 +1,13 @@
 import csv
 import io
 import json
+import tempfile
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any, Optional
 
 from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.responses import Response, StreamingResponse
 from starlette.concurrency import run_in_threadpool
 from sqlalchemy import func, or_, text
 from sqlalchemy.orm import Session, selectinload
@@ -21,6 +22,12 @@ from app.services.detection import run_all_checks
 from app.services.extraction import extract_text_from_image, extract_text_from_pdf, parse_invoice_text
 from app.services.intelligence import analyze_invoice_risk, finding_risk_metadata
 from app.services.po_comparison import compare_po_to_invoice
+from app.services.storage import (
+    StorageError,
+    get_storage_adapter,
+    get_storage_configuration_status,
+    is_object_storage_enabled,
+)
 from app.schemas import DuplicateDetectionResponse, PurchaseOrderInput
 from app.security import (
     AuthenticatedPrincipal,
@@ -31,9 +38,7 @@ from app.security import (
 from app.utils.csv_export import generate_invoice_report_csv, sanitize_csv_cell
 from app.utils.file_handler import (
     compute_file_hash,
-    delete_stored_file,
     generate_safe_filename,
-    get_safe_file_path,
     validate_file,
 )
 
@@ -491,12 +496,31 @@ def get_invoice_activity(
     }
 
 
+_INVOICE_MEDIA_TYPES = {
+    ".pdf": "application/pdf",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".png": "image/png",
+}
+
+
+def _extract_invoice_from_bytes(file_bytes: bytes, ext: str) -> dict:
+    """Write invoice bytes to an ephemeral temp file for PyMuPDF/OCR extraction."""
+    suffix = ext if ext.startswith(".") else f".{ext}"
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tmp_path = Path(tmpdir) / f"extract{suffix}"
+        tmp_path.write_bytes(file_bytes)
+        if suffix == ".pdf":
+            return extract_text_from_pdf(str(tmp_path), settings.TESSERACT_PATH)
+        return extract_text_from_image(str(tmp_path), settings.TESSERACT_PATH)
+
+
 @router.get("/invoices/{invoice_id}/file")
 def get_invoice_file(
     invoice_id: int,
     db: Session = Depends(get_db),
     workspace_id: int = Depends(get_current_workspace_id),
-) -> FileResponse:
+) -> Response:
     invoice = db.query(Invoice.id, Invoice.stored_filename, Invoice.file_type).filter(
         Invoice.id == invoice_id,
         Invoice.workspace_id == workspace_id,
@@ -504,23 +528,26 @@ def get_invoice_file(
     if not invoice:
         raise HTTPException(status_code=404, detail="Invoice not found.")
 
-    upload_dir = str(Path(settings.UPLOAD_DIR).resolve())
-    file_path = get_safe_file_path(invoice.stored_filename, upload_dir)
-    if file_path is None:
-        raise HTTPException(status_code=404, detail="Invoice file not found.")
-
-    media_types = {
-        ".pdf": "application/pdf",
-        ".jpg": "image/jpeg",
-        ".jpeg": "image/jpeg",
-        ".png": "image/png",
-    }
-    media_type = media_types.get(invoice.file_type.lower())
+    media_type = _INVOICE_MEDIA_TYPES.get(invoice.file_type.lower())
     if media_type is None:
         raise HTTPException(status_code=404, detail="Invoice file not found.")
 
-    return FileResponse(
-        file_path,
+    try:
+        storage = get_storage_adapter()
+        file_bytes = storage.get_bytes(
+            invoice.stored_filename, expected_workspace_id=workspace_id
+        )
+    except (StorageError, PermissionError, ValueError) as exc:
+        raise HTTPException(
+            status_code=503,
+            detail="Invoice storage is temporarily unavailable. Please try again.",
+        ) from exc
+
+    if file_bytes is None:
+        raise HTTPException(status_code=404, detail="Invoice file not found.")
+
+    return Response(
+        content=file_bytes,
         media_type=media_type,
         headers={
             "Cache-Control": "no-store",
@@ -751,21 +778,38 @@ async def upload_invoice(
         db.commit()
         raise HTTPException(status_code=409, detail="This exact file is a duplicate of an invoice already in storage.")
 
-    upload_dir = Path(settings.UPLOAD_DIR).resolve()
+    try:
+        storage = get_storage_adapter()
+    except StorageError as exc:
+        raise HTTPException(
+            status_code=503,
+            detail="Invoice storage is temporarily unavailable. Please try again.",
+        ) from exc
+
     stored_filename = generate_safe_filename(file.filename, workspace_id=workspace_id)
-    stored_path = upload_dir / stored_filename
-    stored_path.parent.mkdir(parents=True, exist_ok=True)
-    stored_path.write_bytes(file_bytes)
+    object_stored = False
 
     try:
-        if ext == ".pdf":
+        if ext in {".pdf", ".jpg", ".jpeg", ".png"}:
             extraction_result = await run_in_threadpool(
-                extract_text_from_pdf, str(stored_path), settings.TESSERACT_PATH
+                _extract_invoice_from_bytes, file_bytes, ext
             )
         else:
-            extraction_result = await run_in_threadpool(
-                extract_text_from_image, str(stored_path), settings.TESSERACT_PATH
+            raise HTTPException(status_code=415, detail="Unsupported file type.")
+
+        try:
+            storage.put_bytes(
+                stored_filename,
+                file_bytes,
+                content_type=_INVOICE_MEDIA_TYPES.get(ext, "application/octet-stream"),
+                expected_workspace_id=workspace_id,
             )
+            object_stored = True
+        except StorageError as exc:
+            raise HTTPException(
+                status_code=503,
+                detail="Invoice storage is temporarily unavailable. Please try again.",
+            ) from exc
 
         extracted = parse_invoice_text(extraction_result.get("text", "") or "")
         invoice = Invoice(
@@ -822,8 +866,11 @@ async def upload_invoice(
         return _serialize_invoice(invoice)
     except Exception:
         db.rollback()
-        if stored_path.exists():
-            stored_path.unlink(missing_ok=True)
+        if object_stored:
+            try:
+                storage.delete(stored_filename, expected_workspace_id=workspace_id)
+            except Exception:
+                pass
         raise
 
 
@@ -846,26 +893,30 @@ async def retry_invoice_extraction(
             detail="Extraction can only be retried after a failed attempt.",
         )
 
-    upload_dir = str(Path(settings.UPLOAD_DIR).resolve())
-    stored_path = get_safe_file_path(invoice.stored_filename, upload_dir)
-    if stored_path is None or not stored_path.is_file():
+    try:
+        storage = get_storage_adapter()
+        file_bytes = storage.get_bytes(
+            invoice.stored_filename, expected_workspace_id=workspace_id
+        )
+    except (StorageError, PermissionError, ValueError) as exc:
+        raise HTTPException(
+            status_code=503,
+            detail="Invoice storage is temporarily unavailable. Please try again.",
+        ) from exc
+    if file_bytes is None:
         raise HTTPException(status_code=404, detail="Stored invoice file is unavailable.")
+
+    extension = invoice.file_type.lower()
+    if extension not in (".pdf", ".jpg", ".jpeg", ".png"):
+        raise HTTPException(status_code=415, detail="Stored invoice file type is unsupported.")
 
     invoice.processing_status = "processing"
     invoice.processing_error = None
     invoice.processing_attempts += 1
     invoice.last_processing_attempt_at = datetime.utcnow()
-    extension = invoice.file_type.lower()
-    if extension == ".pdf":
-        extraction_result = await run_in_threadpool(
-            extract_text_from_pdf, str(stored_path), settings.TESSERACT_PATH
-        )
-    elif extension in (".jpg", ".jpeg", ".png"):
-        extraction_result = await run_in_threadpool(
-            extract_text_from_image, str(stored_path), settings.TESSERACT_PATH
-        )
-    else:
-        raise HTTPException(status_code=415, detail="Stored invoice file type is unsupported.")
+    extraction_result = await run_in_threadpool(
+        _extract_invoice_from_bytes, file_bytes, extension
+    )
 
     extracted = parse_invoice_text(extraction_result.get("text", "") or "")
     invoice.raw_extracted_text = extraction_result.get("text") or invoice.raw_extracted_text
@@ -932,6 +983,17 @@ def delete_invoice(
     if not invoice:
         raise HTTPException(status_code=404, detail="Invoice not found.")
 
+    try:
+        storage = get_storage_adapter()
+        file_deleted = storage.delete(
+            invoice.stored_filename, expected_workspace_id=workspace_id
+        )
+    except (StorageError, PermissionError, ValueError) as exc:
+        raise HTTPException(
+            status_code=503,
+            detail="Invoice storage is temporarily unavailable. Please try again.",
+        ) from exc
+
     workspace_invoice_ids = db.query(Invoice.id).filter(Invoice.workspace_id == workspace_id)
     db.query(Finding).filter(
         Finding.related_invoice_id == invoice_id,
@@ -944,7 +1006,6 @@ def delete_invoice(
             DuplicateDetection.matched_invoice_id == invoice_id,
         ),
     ).delete(synchronize_session=False)
-    file_deleted = delete_stored_file(invoice.stored_filename, str(Path(settings.UPLOAD_DIR).resolve()))
     record_audit_log(
         db,
         action="invoice_deleted",
@@ -1054,8 +1115,44 @@ def privacy_details(
             "size_bytes": 0,
         }
         retention_summary = f"Managed {dialect_name} database with configurable workspace retention policy."
+    total_invoices = db.query(func.count(Invoice.id)).filter(
+        Invoice.workspace_id == workspace_id
+    ).scalar() or 0
+    total_upload_bytes = db.query(func.coalesce(func.sum(Invoice.file_size), 0)).filter(
+        Invoice.workspace_id == workspace_id
+    ).scalar() or 0
+    total_findings = db.query(func.count(Finding.id)).join(
+        Invoice, Invoice.id == Finding.invoice_id
+    ).filter(Invoice.workspace_id == workspace_id).scalar() or 0
+
     is_production = settings.is_production
-    if is_production:
+    if is_object_storage_enabled():
+        storage_status = get_storage_configuration_status()
+        uploads = {
+            "path": f"private object storage (ws_{workspace_id})",
+            "status": "available" if storage_status["ready"] else "unavailable",
+            "file_count": int(total_invoices),
+            "size_bytes": int(total_upload_bytes),
+            "error": (
+                None
+                if storage_status["ready"]
+                else f"Missing configuration: {', '.join(storage_status['missing_fields'])}"
+            ),
+        }
+        reports_info = _storage_directory_info(Path(settings.REPORT_DIR))
+        reports = {
+            "path": "managed reports storage" if is_production else reports_info["path"],
+            "status": reports_info["status"],
+            "file_count": 0 if is_production else reports_info["file_count"],
+            "size_bytes": 0 if is_production else reports_info["size_bytes"],
+            "error": reports_info["error"],
+        }
+        storage_location = (
+            f"Database: {database_info['path']}; "
+            f"uploads: {uploads['path']}; "
+            f"reports: {reports['path']}"
+        )
+    elif is_production:
         uploads = _storage_directory_info(Path(settings.UPLOAD_DIR) / f"ws_{workspace_id}")
         uploads["path"] = f"workspace-scoped storage (ws_{workspace_id})"
         reports_info = _storage_directory_info(Path(settings.REPORT_DIR))
@@ -1079,12 +1176,6 @@ def privacy_details(
             f"uploads: {uploads['path']}; "
             f"reports: {reports['path']}"
         )
-    total_invoices = db.query(func.count(Invoice.id)).filter(
-        Invoice.workspace_id == workspace_id
-    ).scalar() or 0
-    total_findings = db.query(func.count(Finding.id)).join(
-        Invoice, Invoice.id == Finding.invoice_id
-    ).filter(Invoice.workspace_id == workspace_id).scalar() or 0
     return {
         "data_stored": [
             "workspace account and membership metadata",

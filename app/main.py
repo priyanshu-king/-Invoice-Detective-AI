@@ -17,6 +17,7 @@ from app.routers.support import router as support_router
 from app.routers.vendors import router as vendors_router
 from app.services.demo_data import seed_demo_data
 from app.services.email import validate_email_configuration_on_startup
+from app.services.storage import validate_storage_configuration_on_startup
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 UPLOAD_DIR = BASE_DIR / settings.UPLOAD_DIR
@@ -72,6 +73,7 @@ app.include_router(health_router, prefix="/api")
 def startup_event() -> None:
     init_db()
     validate_email_configuration_on_startup()
+    validate_storage_configuration_on_startup()
     os.makedirs(str(UPLOAD_DIR), exist_ok=True)
     os.makedirs(str(REPORT_DIR), exist_ok=True)
     db = SessionLocal()

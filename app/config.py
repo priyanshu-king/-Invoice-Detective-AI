@@ -38,9 +38,16 @@ class Settings(BaseSettings):
     DB_BACKUP_DIR: str = "./database_backups"
     SEED_DEMO_DATA: bool = False
 
-    # File upload & storage
+    # File upload & storage (local | r2 | s3)
     STORAGE_BACKEND: str = "local"
     UPLOAD_DIR: str = "./uploads"
+    STORAGE_BUCKET: str = ""
+    STORAGE_ENDPOINT_URL: str = ""
+    STORAGE_REGION: str = "auto"
+    STORAGE_ACCESS_KEY_ID: str = ""
+    STORAGE_SECRET_ACCESS_KEY: str = ""
+    STORAGE_KEY_PREFIX: str = "invoices"
+    STORAGE_SIGNED_URL_TTL_SECONDS: int = Field(default=300, ge=60, le=900)
     MAX_FILE_SIZE_MB: int = 20
     MAX_UPLOAD_COUNT: int = 50
     DEFAULT_RETENTION_DAYS: int = Field(default=365, ge=30, le=3650)
@@ -90,6 +97,11 @@ class Settings(BaseSettings):
     # Server
     HOST: str = "127.0.0.1"
     PORT: int = 8000
+
+    @property
+    def storage_backend_normalized(self) -> str:
+        """Normalized storage backend selector (local | r2 | s3)."""
+        return self.STORAGE_BACKEND.strip().strip('"').strip("'").lower() or "local"
 
     @property
     def is_production(self) -> bool:

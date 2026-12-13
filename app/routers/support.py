@@ -43,7 +43,7 @@ from app.security import (
 from app.services.audit import record_audit_log
 from app.services.email import send_contact_notifications
 from app.services.rate_limit import client_ip_from_request, enforce_rate_limit
-from app.utils.file_handler import delete_stored_file
+from app.services.storage import StorageError, get_storage_adapter
 
 
 router = APIRouter(tags=["support-and-workspace"])
@@ -361,7 +361,7 @@ def delete_workspace(
 
     workspace_id = workspace.id
     workspace_name = workspace.name
-    upload_dir = str(Path(settings.UPLOAD_DIR).resolve())
+    storage = get_storage_adapter()
     invoices = db.query(Invoice).filter(Invoice.workspace_id == workspace_id).all()
     invoice_ids = [inv.id for inv in invoices]
     if invoice_ids:
@@ -382,8 +382,14 @@ def delete_workspace(
         db.query(PurchaseOrderComparison).filter(
             PurchaseOrderComparison.invoice_id.in_(invoice_ids)
         ).delete(synchronize_session=False)
-        for inv in invoices:
-            delete_stored_file(inv.stored_filename, upload_dir)
+        try:
+            for inv in invoices:
+                storage.delete(inv.stored_filename, expected_workspace_id=workspace_id)
+        except StorageError as exc:
+            raise HTTPException(
+                status_code=503,
+                detail="Invoice storage is temporarily unavailable. Please try again.",
+            ) from exc
         db.query(Invoice).filter(Invoice.id.in_(invoice_ids)).delete(synchronize_session=False)
         db.flush()
 

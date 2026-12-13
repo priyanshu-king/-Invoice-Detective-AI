@@ -15,9 +15,23 @@ services:
       - key: SEED_DEMO_DATA
         value: "false"
       - key: STORAGE_BACKEND
-        value: local
+        value: r2
       - key: UPLOAD_DIR
         value: /srv/app/uploads
+      - key: STORAGE_BUCKET
+        sync: false
+      - key: STORAGE_ENDPOINT_URL
+        sync: false
+      - key: STORAGE_REGION
+        value: auto
+      - key: STORAGE_ACCESS_KEY_ID
+        sync: false
+      - key: STORAGE_SECRET_ACCESS_KEY
+        sync: false
+      - key: STORAGE_KEY_PREFIX
+        value: invoices
+      - key: STORAGE_SIGNED_URL_TTL_SECONDS
+        value: "300"
       - key: REPORT_DIR
         value: /srv/app/reports
       - key: DB_BACKUP_DIR
