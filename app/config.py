@@ -5,8 +5,20 @@ Loads settings from .env file using Pydantic Settings.
 """
 
 from typing import Optional
+from urllib.parse import urlsplit
 from pydantic import Field
 from pydantic_settings import BaseSettings
+
+
+def _normalize_origin(raw: str) -> str:
+    """Normalize an origin URL (strip quotes, spaces, trailing slashes, and paths)."""
+    cleaned = raw.strip().strip('"').strip("'").rstrip("/")
+    if not cleaned or cleaned == "*":
+        return ""
+    parsed = urlsplit(cleaned)
+    if parsed.scheme in {"http", "https"} and parsed.netloc:
+        return f"{parsed.scheme.lower()}://{parsed.netloc.lower()}"
+    return ""
 
 
 class Settings(BaseSettings):
@@ -80,8 +92,32 @@ class Settings(BaseSettings):
 
     @property
     def cors_origins_list(self) -> list[str]:
-        """Split comma-separated CORS origins into a list."""
-        return [origin.strip() for origin in self.CORS_ORIGINS.split(",") if origin.strip()]
+        """Split comma-separated CORS origins, normalize them, and include FRONTEND_BASE_URL origins."""
+        origins: list[str] = []
+        seen: set[str] = set()
+
+        def _append(candidate: str) -> None:
+            normalized = _normalize_origin(candidate)
+            if normalized and normalized not in seen:
+                seen.add(normalized)
+                origins.append(normalized)
+
+        for origin in self.CORS_ORIGINS.split(","):
+            _append(origin)
+
+        frontend_origin = _normalize_origin(self.FRONTEND_BASE_URL)
+        if frontend_origin:
+            _append(frontend_origin)
+            parsed = urlsplit(frontend_origin)
+            hostname = parsed.hostname or ""
+            if parsed.scheme == "https" and "." in hostname:
+                port_suffix = f":{parsed.port}" if parsed.port else ""
+                if hostname.startswith("www."):
+                    _append(f"https://{hostname[4:]}{port_suffix}")
+                else:
+                    _append(f"https://www.{hostname}{port_suffix}")
+
+        return origins
 
     @property
     def platform_admin_emails_list(self) -> set[str]:

@@ -565,3 +565,67 @@ def test_privacy_endpoint_isolates_uploads_in_production(saas_env, monkeypatch):
     assert body["uploads"]["path"] == f"workspace-scoped storage (ws_{ws1_id})"
     assert body["reports"]["path"] == "managed reports storage"
     assert str(settings.UPLOAD_DIR) not in body["storage_location"]
+
+
+def test_cors_origins_normalization_and_frontend_base_url_derivation():
+    from app.config import Settings
+
+    cfg = Settings(
+        CORS_ORIGINS=' "https://invoice-detective-dash.vercel.app/" , *, http://localhost:5174/ ',
+        FRONTEND_BASE_URL="https://invoiceaihub.com/",
+    )
+    origins = cfg.cors_origins_list
+    assert "*" not in origins
+    assert "https://invoice-detective-dash.vercel.app" in origins
+    assert "http://localhost:5174" in origins
+    assert "https://invoiceaihub.com" in origins
+    assert "https://www.invoiceaihub.com" in origins
+    assert len(origins) == len(set(origins))
+
+
+def test_signup_workspace_logout_and_relogin_lifecycle(saas_env):
+    client, SessionMaker = saas_env
+    password = "ProdSignupTestPassword2026!"
+
+    reg = client.post(
+        "/api/auth/register",
+        json={
+            "email": "e2e-signup@example.test",
+            "password": password,
+            "workspace_name": "E2E Signup Workspace",
+        },
+    )
+    assert reg.status_code == 201
+    token_1 = reg.json()["access_token"]
+    h1 = {"Authorization": f"Bearer {token_1}"}
+
+    me = client.get("/api/auth/me", headers=h1)
+    assert me.status_code == 200
+    assert me.json()["workspace"]["name"] == "E2E Signup Workspace"
+
+    logout_res = client.post("/api/auth/logout", headers=h1)
+    assert logout_res.status_code == 200
+    assert client.get("/api/auth/me", headers=h1).status_code == 401
+
+    login_res = client.post(
+        "/api/auth/login",
+        json={"email": "e2e-signup@example.test", "password": password},
+    )
+    assert login_res.status_code == 200
+    token_2 = login_res.json()["access_token"]
+    assert token_2 != token_1
+
+    dash = client.get("/api/dashboard", headers={"Authorization": f"Bearer {token_2}"})
+    assert dash.status_code == 200
+    assert dash.json()["total_invoices"] == 0
+
+    with SessionMaker() as db:
+        user = db.query(User).filter(User.email == "e2e-signup@example.test").first()
+        assert user is not None
+        assert user.password_hash.startswith("scrypt$")
+        assert password not in user.password_hash
+        for entry in db.query(AuditLog).all():
+            assert password not in (entry.details or "")
+        for email_row in db.query(EmailLog).all():
+            assert password not in (email_row.subject or "")
+            assert password not in (email_row.error_message or "")

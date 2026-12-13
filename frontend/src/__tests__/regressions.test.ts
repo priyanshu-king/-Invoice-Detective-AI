@@ -8,6 +8,7 @@ import {
   parseRequiredNumber,
 } from '../lib/format'
 import { formatPoComparisonRow } from '../lib/poComparison'
+import { extractErrorDetail, formatNetworkError, normalizeApiBase } from '../lib/api'
 import { FOUNDER_PROFILE, sanitizeEmail, sanitizeExternalUrl } from '../config/founderProfile'
 import {
   isAboutRoute,
@@ -167,5 +168,39 @@ describe('Formatting helpers', () => {
     expect(formatBytes(2048)).toBe('2.00 KB')
     expect(formatCurrencyBreakdown([])).toBe('No totals yet')
     expect(formatCurrency(1500, 'INVALID')).toContain('1,500')
+  })
+})
+
+describe('API base normalization and error formatting', () => {
+  it('normalizes VITE_API_BASE_URL with or without trailing /api', () => {
+    expect(normalizeApiBase('')).toBe('http://127.0.0.1:8000/api')
+    expect(normalizeApiBase('https://invoice-detective-ai.onrender.com')).toBe(
+      'https://invoice-detective-ai.onrender.com/api',
+    )
+    expect(normalizeApiBase('https://invoice-detective-ai.onrender.com/api/')).toBe(
+      'https://invoice-detective-ai.onrender.com/api',
+    )
+  })
+
+  it('formats FastAPI string and 422 validation array error details without [object Object]', () => {
+    expect(extractErrorDetail({ detail: 'An account with this email already exists.' }, 'Fallback')).toBe(
+      'An account with this email already exists.',
+    )
+    expect(
+      extractErrorDetail(
+        {
+          detail: [
+            { loc: ['body', 'password'], msg: 'String should have at least 12 characters' },
+          ],
+        },
+        'Fallback',
+      ),
+    ).toBe('password: String should have at least 12 characters')
+  })
+
+  it('turns raw TypeError Failed to fetch into an actionable connectivity error message', () => {
+    const err = formatNetworkError(new TypeError('Failed to fetch'))
+    expect(err.message).not.toBe('Failed to fetch')
+    expect(err.message).toContain('Unable to reach the Invoice Detective API server')
   })
 })
