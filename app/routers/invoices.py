@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile
-from fastapi.responses import Response, StreamingResponse
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 from starlette.concurrency import run_in_threadpool
 from sqlalchemy import func, or_, text
 from sqlalchemy.orm import Session, selectinload
@@ -554,6 +554,71 @@ def get_invoice_file(
             "Content-Disposition": "inline",
             "X-Content-Type-Options": "nosniff",
         },
+    )
+
+
+@router.get("/invoices/{invoice_id}/file-url")
+def get_invoice_file_url(
+    invoice_id: int,
+    db: Session = Depends(get_db),
+    workspace_id: int = Depends(get_current_workspace_id),
+) -> JSONResponse:
+    invoice = db.query(Invoice.id, Invoice.stored_filename, Invoice.file_type).filter(
+        Invoice.id == invoice_id,
+        Invoice.workspace_id == workspace_id,
+    ).first()
+    if not invoice:
+        raise HTTPException(status_code=404, detail="Invoice not found.")
+
+    if _INVOICE_MEDIA_TYPES.get(invoice.file_type.lower()) is None:
+        raise HTTPException(status_code=404, detail="Invoice file not found.")
+
+    try:
+        storage = get_storage_adapter()
+        object_exists = storage.exists(
+            invoice.stored_filename, expected_workspace_id=workspace_id
+        )
+        if not object_exists:
+            raise HTTPException(status_code=404, detail="Invoice file not found.")
+
+        signed_url = storage.generate_presigned_get_url(
+            invoice.stored_filename,
+            expires_in=settings.STORAGE_SIGNED_URL_TTL_SECONDS,
+            expected_workspace_id=workspace_id,
+        )
+    except HTTPException:
+        raise
+    except (StorageError, PermissionError, ValueError) as exc:
+        raise HTTPException(
+            status_code=503,
+            detail="Invoice storage is temporarily unavailable. Please try again.",
+        ) from exc
+
+    headers = {
+        "Cache-Control": "no-store",
+        "X-Content-Type-Options": "nosniff",
+    }
+    if signed_url:
+        return JSONResponse(
+            content={
+                "invoice_id": invoice.id,
+                "url": signed_url,
+                "expires_in_seconds": settings.STORAGE_SIGNED_URL_TTL_SECONDS,
+                "storage_backend": settings.storage_backend_normalized,
+                "direct_presigned": True,
+            },
+            headers=headers,
+        )
+
+    return JSONResponse(
+        content={
+            "invoice_id": invoice.id,
+            "url": f"/api/invoices/{invoice.id}/file",
+            "expires_in_seconds": None,
+            "storage_backend": "local",
+            "direct_presigned": False,
+        },
+        headers=headers,
     )
 
 

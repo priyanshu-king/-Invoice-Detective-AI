@@ -68,6 +68,14 @@ class StorageAdapter(Protocol):
     ) -> bool:
         ...
 
+    def exists(
+        self,
+        stored_filename: str,
+        *,
+        expected_workspace_id: int | None = None,
+    ) -> bool:
+        ...
+
     def generate_presigned_get_url(
         self,
         stored_filename: str,
@@ -111,8 +119,12 @@ def validate_storage_key(
 def _scrub_storage_error(exc: Exception | str) -> str:
     text = str(exc)
     for secret in (
+        (settings.R2_ACCESS_KEY_ID or "").strip(),
+        (settings.R2_SECRET_ACCESS_KEY or "").strip(),
         (settings.STORAGE_ACCESS_KEY_ID or "").strip(),
         (settings.STORAGE_SECRET_ACCESS_KEY or "").strip(),
+        settings.resolved_storage_access_key_id,
+        settings.resolved_storage_secret_access_key,
     ):
         if secret:
             text = text.replace(secret, "[REDACTED_STORAGE_CREDENTIAL]")
@@ -174,6 +186,16 @@ class LocalStorageAdapter:
     ) -> bool:
         safe_key = validate_storage_key(stored_filename, expected_workspace_id=expected_workspace_id)
         return delete_stored_file(safe_key, self.upload_dir)
+
+    def exists(
+        self,
+        stored_filename: str,
+        *,
+        expected_workspace_id: int | None = None,
+    ) -> bool:
+        safe_key = validate_storage_key(stored_filename, expected_workspace_id=expected_workspace_id)
+        file_path = get_safe_file_path(safe_key, self.upload_dir)
+        return file_path is not None and file_path.is_file()
 
     def generate_presigned_get_url(
         self,
@@ -408,6 +430,40 @@ class S3CompatibleStorageAdapter:
             )
         return True
 
+    def exists(
+        self,
+        stored_filename: str,
+        *,
+        expected_workspace_id: int | None = None,
+    ) -> bool:
+        canonical_uri, url = self._canonical_uri_and_url(
+            stored_filename, expected_workspace_id=expected_workspace_id
+        )
+        headers = self._signed_headers(
+            method="HEAD",
+            canonical_uri=canonical_uri,
+            payload_sha256=EMPTY_PAYLOAD_SHA256,
+        )
+        try:
+            with httpx.Client(timeout=15.0) as client:
+                resp = client.request("HEAD", url, headers=headers)
+        except Exception as exc:
+            logger.warning("Object storage HEAD transport failure: %s", _scrub_storage_error(exc))
+            raise StorageUnavailableError("Unable to check invoice document in object storage.") from exc
+
+        if resp.status_code == 404:
+            return False
+        if resp.status_code != 200:
+            logger.warning(
+                "Object storage HEAD failed status=%s detail=%s",
+                resp.status_code,
+                _scrub_storage_error(resp.text),
+            )
+            raise StorageUnavailableError(
+                f"Object storage check failed ({resp.status_code})."
+            )
+        return True
+
     def generate_presigned_get_url(
         self,
         stored_filename: str,
@@ -462,14 +518,18 @@ def get_storage_configuration_status() -> dict[str, Any]:
     backend = settings.storage_backend_normalized
     missing_fields: list[str] = []
     if backend in OBJECT_STORAGE_BACKENDS:
-        if not settings.STORAGE_BUCKET.strip():
-            missing_fields.append("STORAGE_BUCKET")
-        if not settings.STORAGE_ENDPOINT_URL.strip():
-            missing_fields.append("STORAGE_ENDPOINT_URL")
-        if not settings.STORAGE_ACCESS_KEY_ID.strip():
-            missing_fields.append("STORAGE_ACCESS_KEY_ID")
-        if not settings.STORAGE_SECRET_ACCESS_KEY.strip():
-            missing_fields.append("STORAGE_SECRET_ACCESS_KEY")
+        if not settings.resolved_storage_bucket:
+            missing_fields.append("R2_BUCKET_NAME" if backend == "r2" else "STORAGE_BUCKET")
+        if not settings.resolved_storage_endpoint:
+            missing_fields.append(
+                "R2_ENDPOINT or CLOUDFLARE_ACCOUNT_ID" if backend == "r2" else "STORAGE_ENDPOINT_URL"
+            )
+        if not settings.resolved_storage_access_key_id:
+            missing_fields.append("R2_ACCESS_KEY_ID" if backend == "r2" else "STORAGE_ACCESS_KEY_ID")
+        if not settings.resolved_storage_secret_access_key:
+            missing_fields.append(
+                "R2_SECRET_ACCESS_KEY" if backend == "r2" else "STORAGE_SECRET_ACCESS_KEY"
+            )
     elif backend != "local":
         missing_fields.append(f"Unsupported STORAGE_BACKEND={backend}")
 
@@ -506,11 +566,11 @@ def get_storage_adapter() -> StorageAdapter:
     backend = settings.storage_backend_normalized
     if backend in OBJECT_STORAGE_BACKENDS:
         return S3CompatibleStorageAdapter(
-            bucket=settings.STORAGE_BUCKET,
-            endpoint_url=settings.STORAGE_ENDPOINT_URL,
+            bucket=settings.resolved_storage_bucket,
+            endpoint_url=settings.resolved_storage_endpoint,
             region=settings.STORAGE_REGION,
-            access_key_id=settings.STORAGE_ACCESS_KEY_ID,
-            secret_access_key=settings.STORAGE_SECRET_ACCESS_KEY,
+            access_key_id=settings.resolved_storage_access_key_id,
+            secret_access_key=settings.resolved_storage_secret_access_key,
             key_prefix=settings.STORAGE_KEY_PREFIX,
             default_ttl_seconds=settings.STORAGE_SIGNED_URL_TTL_SECONDS,
         )

@@ -17,6 +17,7 @@ from app.services.rate_limit import reset_rate_limits
 from app.services.storage import (
     S3CompatibleStorageAdapter,
     StorageConfigurationError,
+    get_storage_configuration_status,
     validate_storage_key,
 )
 
@@ -52,12 +53,16 @@ def r2_env(tmp_path, monkeypatch):
         recorded_requests.append({"method": method, "url": url_str, "headers": dict(headers or {})})
         mode = injected_error["mode"]
         if mode == "put_500" and method == "PUT":
-            return FakeResponse(500, text=f"Upstream error key={settings.STORAGE_SECRET_ACCESS_KEY}")
+            return FakeResponse(500, text=f"Upstream error key={settings.R2_SECRET_ACCESS_KEY}")
         if mode == "put_network" and method == "PUT":
-            raise httpx.ConnectError(f"Network down secret={settings.STORAGE_ACCESS_KEY_ID}")
+            raise httpx.ConnectError(f"Network down secret={settings.R2_ACCESS_KEY_ID}")
 
         if method == "PUT":
             bucket_objects[url_str] = (bytes(content), (headers or {}).get("Content-Type", "application/octet-stream"))
+            return FakeResponse(200)
+        if method == "HEAD":
+            if url_str not in bucket_objects:
+                return FakeResponse(404)
             return FakeResponse(200)
         if method == "GET":
             item = bucket_objects.get(url_str)
@@ -81,11 +86,16 @@ def r2_env(tmp_path, monkeypatch):
     monkeypatch.setattr(settings, "APP_ENV", "production")
     monkeypatch.setattr(settings, "ALLOW_PUBLIC_AUTH", True)
     monkeypatch.setattr(settings, "STORAGE_BACKEND", "r2")
-    monkeypatch.setattr(settings, "STORAGE_BUCKET", "invoice-detective-private")
-    monkeypatch.setattr(settings, "STORAGE_ENDPOINT_URL", "https://acct123.r2.cloudflarestorage.com")
+    monkeypatch.setattr(settings, "CLOUDFLARE_ACCOUNT_ID", "acct123")
+    monkeypatch.setattr(settings, "R2_BUCKET_NAME", "invoice-detective-private")
+    monkeypatch.setattr(settings, "R2_ENDPOINT", "https://acct123.r2.cloudflarestorage.com")
+    monkeypatch.setattr(settings, "R2_ACCESS_KEY_ID", "r2_access_key_test_123")
+    monkeypatch.setattr(settings, "R2_SECRET_ACCESS_KEY", "r2_secret_key_test_456")
+    monkeypatch.setattr(settings, "STORAGE_BUCKET", "")
+    monkeypatch.setattr(settings, "STORAGE_ENDPOINT_URL", "")
     monkeypatch.setattr(settings, "STORAGE_REGION", "auto")
-    monkeypatch.setattr(settings, "STORAGE_ACCESS_KEY_ID", "r2_access_key_test_123")
-    monkeypatch.setattr(settings, "STORAGE_SECRET_ACCESS_KEY", "r2_secret_key_test_456")
+    monkeypatch.setattr(settings, "STORAGE_ACCESS_KEY_ID", "")
+    monkeypatch.setattr(settings, "STORAGE_SECRET_ACCESS_KEY", "")
     monkeypatch.setattr(settings, "STORAGE_KEY_PREFIX", "invoices")
     monkeypatch.setattr(settings, "STORAGE_SIGNED_URL_TTL_SECONDS", 180)
     monkeypatch.setattr(settings, "UPLOAD_DIR", str(tmp_path / "ephemeral_local"))
@@ -191,6 +201,23 @@ def test_r2_upload_preview_retry_missing_object_and_delete(r2_env):
     assert dl.headers.get("cache-control") == "no-store"
     assert dl.headers.get("x-content-type-options") == "nosniff"
 
+    # Short-lived presigned URL endpoint returns private signed GET URL without caching
+    url_res = client.get(f"/api/invoices/{inv_id}/file-url", headers=h1)
+    assert url_res.status_code == 200, url_res.text
+    assert url_res.headers.get("cache-control") == "no-store"
+    url_body = url_res.json()
+    assert url_body["invoice_id"] == inv_id
+    assert url_body["direct_presigned"] is True
+    assert url_body["storage_backend"] == "r2"
+    assert url_body["expires_in_seconds"] == 180
+    assert url_body["url"].startswith(
+        f"https://acct123.r2.cloudflarestorage.com/invoice-detective-private/invoices/ws_{ws_id}/"
+    )
+    assert "X-Amz-Algorithm=AWS4-HMAC-SHA256" in url_body["url"]
+    assert "X-Amz-Expires=180" in url_body["url"]
+    assert "X-Amz-Signature=" in url_body["url"]
+    assert "r2_secret_key_test_456" not in url_body["url"]
+
     # Privacy endpoint reports workspace-scoped private object storage without leaking endpoint/secrets
     priv = client.get("/api/privacy", headers=h1).json()
     assert priv["uploads"]["path"] == f"private object storage (ws_{ws_id})"
@@ -212,9 +239,10 @@ def test_r2_upload_preview_retry_missing_object_and_delete(r2_env):
     assert retry_res.json()["processing_attempts"] == 2
     assert "Cloud Supply" in (retry_res.json()["vendor_name"] or "")
 
-    # Simulate missing remote object -> /file and /retry-extraction cleanly return 404
+    # Simulate missing remote object -> /file, /file-url, and /retry-extraction cleanly return 404
     saved_obj = bucket_objects.pop(obj_url)
     assert client.get(f"/api/invoices/{inv_id}/file", headers=h1).status_code == 404
+    assert client.get(f"/api/invoices/{inv_id}/file-url", headers=h1).status_code == 404
     with SessionMaker() as db:
         row = db.query(Invoice).filter(Invoice.id == inv_id).first()
         row.processing_status = "failed"
@@ -280,6 +308,7 @@ def test_r2_failed_upload_rollback_cross_tenant_and_workspace_delete(r2_env, mon
     assert len(bucket_objects) == 1
 
     assert client.get(f"/api/invoices/{inv1_id}/file", headers=h2).status_code == 404
+    assert client.get(f"/api/invoices/{inv1_id}/file-url", headers=h2).status_code == 404
     assert client.post(f"/api/invoices/{inv1_id}/retry-extraction", headers=h2).status_code == 404
     assert client.delete(f"/api/invoices/{inv1_id}", headers=h2).status_code == 404
     assert len(bucket_objects) == 1
@@ -293,3 +322,41 @@ def test_r2_failed_upload_rollback_cross_tenant_and_workspace_delete(r2_env, mon
     )
     assert del_ws.status_code == 200
     assert len(bucket_objects) == 0
+
+
+def test_r2_env_resolution_endpoint_derivation_and_local_file_url(r2_env, monkeypatch):
+    client, _, tmp_path, _, _, _ = r2_env
+
+    # Endpoint auto-derives from CLOUDFLARE_ACCOUNT_ID when R2_ENDPOINT is omitted
+    monkeypatch.setattr(settings, "R2_ENDPOINT", "")
+    monkeypatch.setattr(settings, "STORAGE_ENDPOINT_URL", "")
+    monkeypatch.setattr(settings, "CLOUDFLARE_ACCOUNT_ID", "cf_acct_999")
+    assert settings.resolved_storage_endpoint == "https://cf_acct_999.r2.cloudflarestorage.com"
+
+    # Missing R2 fields report exact R2_* names
+    monkeypatch.setattr(settings, "R2_SECRET_ACCESS_KEY", "")
+    status_info = get_storage_configuration_status()
+    assert status_info["ready"] is False
+    assert "R2_SECRET_ACCESS_KEY" in status_info["missing_fields"]
+
+    # Local storage backend supports /file-url returning the authenticated API file path
+    monkeypatch.setattr(settings, "STORAGE_BACKEND", "local")
+    local_dir = tmp_path / "ephemeral_local"
+    local_dir.mkdir(parents=True, exist_ok=True)
+    h1, body1 = _register(client, "local-url@example.test", "Local File Url Workspace")
+    up = client.post(
+        "/api/invoices/upload",
+        headers=h1,
+        files={"file": ("local.pdf", _sample_pdf("Local URL Test"), "application/pdf")},
+    )
+    assert up.status_code == 200, up.text
+    inv_id = up.json()["id"]
+    url_res = client.get(f"/api/invoices/{inv_id}/file-url", headers=h1)
+    assert url_res.status_code == 200
+    assert url_res.json() == {
+        "invoice_id": inv_id,
+        "url": f"/api/invoices/{inv_id}/file",
+        "expires_in_seconds": None,
+        "storage_backend": "local",
+        "direct_presigned": False,
+    }

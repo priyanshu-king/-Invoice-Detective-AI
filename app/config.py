@@ -41,6 +41,11 @@ class Settings(BaseSettings):
     # File upload & storage (local | r2 | s3)
     STORAGE_BACKEND: str = "local"
     UPLOAD_DIR: str = "./uploads"
+    CLOUDFLARE_ACCOUNT_ID: str = ""
+    R2_ACCESS_KEY_ID: str = ""
+    R2_SECRET_ACCESS_KEY: str = ""
+    R2_BUCKET_NAME: str = ""
+    R2_ENDPOINT: str = ""
     STORAGE_BUCKET: str = ""
     STORAGE_ENDPOINT_URL: str = ""
     STORAGE_REGION: str = "auto"
@@ -102,6 +107,32 @@ class Settings(BaseSettings):
     def storage_backend_normalized(self) -> str:
         """Normalized storage backend selector (local | r2 | s3)."""
         return self.STORAGE_BACKEND.strip().strip('"').strip("'").lower() or "local"
+
+    @property
+    def resolved_storage_bucket(self) -> str:
+        """Resolve private bucket name from R2_BUCKET_NAME or fallback STORAGE_BUCKET."""
+        return self.R2_BUCKET_NAME.strip() or self.STORAGE_BUCKET.strip()
+
+    @property
+    def resolved_storage_endpoint(self) -> str:
+        """Resolve R2/S3 endpoint URL, deriving Cloudflare R2 endpoint from CLOUDFLARE_ACCOUNT_ID if needed."""
+        explicit = self.R2_ENDPOINT.strip() or self.STORAGE_ENDPOINT_URL.strip()
+        if explicit:
+            return explicit.rstrip("/")
+        account_id = self.CLOUDFLARE_ACCOUNT_ID.strip()
+        if account_id:
+            return f"https://{account_id}.r2.cloudflarestorage.com"
+        return ""
+
+    @property
+    def resolved_storage_access_key_id(self) -> str:
+        """Resolve R2/S3 access key ID from R2_ACCESS_KEY_ID or fallback STORAGE_ACCESS_KEY_ID."""
+        return self.R2_ACCESS_KEY_ID.strip() or self.STORAGE_ACCESS_KEY_ID.strip()
+
+    @property
+    def resolved_storage_secret_access_key(self) -> str:
+        """Resolve R2/S3 secret access key from R2_SECRET_ACCESS_KEY or fallback STORAGE_SECRET_ACCESS_KEY."""
+        return self.R2_SECRET_ACCESS_KEY.strip() or self.STORAGE_SECRET_ACCESS_KEY.strip()
 
     @property
     def is_production(self) -> bool:
